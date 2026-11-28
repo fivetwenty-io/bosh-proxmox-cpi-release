@@ -19,6 +19,7 @@ The [BOSH Acceptance Tests](https://github.com/cloudfoundry/bosh-acceptance-test
 | Date | Result | Examples | Failures | Wall clock | Report |
 |---|---|---|---|---|---|
 | 2026-12-04 | PASSED | 47 | 0 | 2h23m42s | [runs/2026-12-04-054553.md](runs/2026-12-04-054553.md) |
+| 2026-11-28 | PASSED | 47 | 0 | 2h23m32s | [runs/2026-11-28-040846.md](runs/2026-11-28-040846.md) |
 | 2026-11-27 | PASSED | 47 | 0 | 2h23m31s | [runs/2026-11-27-160800.md](runs/2026-11-27-160800.md) |
 | 2026-11-26 | PASSED | 47 | 0 | 2h23m44s | [runs/2026-11-26-043251.md](runs/2026-11-26-043251.md) |
 | 2026-11-25 | PASSED | 47 | 0 | 2h23m41s | [runs/2026-11-25-211455.md](runs/2026-11-25-211455.md) |

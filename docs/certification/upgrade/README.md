@@ -21,6 +21,7 @@ The [BOSH CPI certification](https://github.com/cloudfoundry/bosh-cpi-certificat
 | Date | Result | CPI upgrade | Steps failed | Wall clock | Report |
 |---|---|---|---|---|---|
 | 2026-12-04 | PASSED | 0.14.1 to candidate.tgz | 0 | 1h09m59s | [runs/2026-12-04-040820.md](runs/2026-12-04-040820.md) |
+| 2026-11-28 | PASSED | 0.14.0 to 0.14.1 | 0 | 1h09m22s | [runs/2026-11-28-023148.md](runs/2026-11-28-023148.md) |
 | 2026-11-27 | PASSED | 0.14.0 to candidate.tgz | 0 | 1h09m57s | [runs/2026-11-27-143000.md](runs/2026-11-27-143000.md) |
 | 2026-11-26 | PASSED | 0.13.3 to candidate.tgz | 0 | 1h09m03s | [runs/2026-11-26-025636.md](runs/2026-11-26-025636.md) |
 | 2026-11-25 | PASSED | 0.13.2 to candidate.tgz | 0 | 1h08m26s | [runs/2026-11-25-193848.md](runs/2026-11-25-193848.md) |
