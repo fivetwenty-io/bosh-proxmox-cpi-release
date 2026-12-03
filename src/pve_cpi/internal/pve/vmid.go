@@ -75,6 +75,9 @@ type allocOpts struct {
 	// and rules name into its used-set, answering a failed read as the
 	// policy says. Set via WithHAStateScan; HAStateScanNone reads nothing.
 	haStateScan HAStateScanPolicy
+	// heldVMIDs are VMIDs the caller's own records still hold. NextVMID
+	// unions them into its used-set. Set via WithHeldVMIDs.
+	heldVMIDs []int
 }
 
 // storageScanTarget is one (node, storage) pair queued by WithExtraStorageScan.
@@ -195,6 +198,19 @@ func WithExtraStorageScan(node, storage string) AllocOption {
 func WithNodeImageStorageScan(node string) AllocOption {
 	return func(o *allocOpts) {
 		o.imageStorageScanNode = node
+	}
+}
+
+// WithHeldVMIDs leaves out VMIDs that the caller's own records still hold,
+// such as a planned root step whose create never reached PVE. Values at or
+// below zero are ignored. It may be given more than once.
+func WithHeldVMIDs(ids ...int) AllocOption {
+	return func(o *allocOpts) {
+		for _, id := range ids {
+			if id > 0 {
+				o.heldVMIDs = append(o.heldVMIDs, id)
+			}
+		}
 	}
 }
 
@@ -437,6 +453,10 @@ func NextVMID(ctx context.Context, c Client, opts ...AllocOption) (int, error) {
 		for id := range haUsed {
 			used[id] = struct{}{}
 		}
+	}
+
+	for _, id := range ao.heldVMIDs {
+		used[id] = struct{}{}
 	}
 
 	// Lock only for the pure in-memory scan so two goroutines with identical

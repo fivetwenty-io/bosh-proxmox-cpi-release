@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -234,6 +235,56 @@ func TestNextVMID_CustomRange_AllUsed(t *testing.T) {
 	_, err := pve.NextVMID(context.Background(), c, pve.WithRange(200, 202))
 	if err == nil {
 		t.Fatal("expected exhausted error, got nil")
+	}
+}
+
+func TestNextVMIDSkipsHeldVMIDs(t *testing.T) {
+	t.Parallel()
+	c := newVMIDClient(func(_ context.Context, _ *sdkcluster.ListResourcesParams) (*sdkcluster.ListResourcesResponse, error) {
+		return buildResources(4240), nil
+	})
+
+	for i := range 50 {
+		id, err := pve.NextVMID(context.Background(), c, pve.WithRange(4240, 4243), pve.WithHeldVMIDs(4241, 4242))
+		if err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+		if id != 4243 {
+			t.Fatalf("call %d: got VMID %d, want 4243", i, id)
+		}
+	}
+}
+
+func TestNextVMIDHeldVMIDsExhaustRange(t *testing.T) {
+	t.Parallel()
+	c := newVMIDClient(func(_ context.Context, _ *sdkcluster.ListResourcesParams) (*sdkcluster.ListResourcesResponse, error) {
+		return buildResources(), nil
+	})
+
+	_, err := pve.NextVMID(context.Background(), c, pve.WithRange(4240, 4242),
+		pve.WithHeldVMIDs(4240, 4241), pve.WithHeldVMIDs(4242))
+	if err == nil {
+		t.Fatal("expected exhausted error, got nil")
+	}
+	if !strings.Contains(err.Error(), "no free VMID in range") {
+		t.Errorf("error %q does not carry the range-exhausted message", err.Error())
+	}
+}
+
+func TestNextVMIDIgnoresNonPositiveHeldVMIDs(t *testing.T) {
+	t.Parallel()
+	c := newVMIDClient(func(_ context.Context, _ *sdkcluster.ListResourcesParams) (*sdkcluster.ListResourcesResponse, error) {
+		return buildResources(4240, 4241), nil
+	})
+
+	for i := range 20 {
+		id, err := pve.NextVMID(context.Background(), c, pve.WithRange(4240, 4242), pve.WithHeldVMIDs(0, -1, -4242))
+		if err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+		if id != 4242 {
+			t.Fatalf("call %d: got VMID %d, want 4242", i, id)
+		}
 	}
 }
 
