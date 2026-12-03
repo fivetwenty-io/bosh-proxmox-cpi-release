@@ -83,7 +83,7 @@ func CleanupStorageAllocation(ctx context.Context, deps Deps, journal *aj.Journa
 	}
 
 	phase = "pending_ownership"
-	ownership, err = storageCleanupPendingOwnership(ctx, deps, journal, record, settlement, ownership)
+	ownership, err = storageCleanupPendingOwnership(ctx, deps, journal, record, report, settlement, ownership)
 	if err != nil {
 		return result, storageDecisionSourceError(err)
 	}
@@ -104,6 +104,13 @@ func CleanupStorageAllocation(ctx context.Context, deps Deps, journal *aj.Journa
 			if evidence.AllocationID == record.ID {
 				return result, storageRefusal("unsubmitted allocation has unexplained provenance")
 			}
+		}
+		if settlement != nil && settlement.UnsubmittedRoot != nil {
+			phase = "close_unsubmitted_attempt"
+			if record, err = closeUnsubmittedRootAttempt(handle, record, ownership); err != nil {
+				return result, err
+			}
+			phase = "persist_admission"
 		}
 		admission.AbsenceVerified = true
 		admission.ArtifactDispositionVerified = true

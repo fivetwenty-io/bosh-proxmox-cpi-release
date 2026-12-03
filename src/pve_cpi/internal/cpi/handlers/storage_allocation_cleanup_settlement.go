@@ -27,6 +27,7 @@ type cleanupSettlement struct {
 	CompletedUpload       *aj.Target                        `json:"completed_upload,omitempty"`
 	UnknownDiskAllocation bool                              `json:"unknown_disk_allocation,omitempty"`
 	CompletedDeletion     *aj.Target                        `json:"completed_deletion,omitempty"`
+	UnsubmittedRoot       *aj.Step                          `json:"unsubmitted_root,omitempty"`
 }
 
 // admitStorageCleanupSettlement admits the open steps of record that this
@@ -43,6 +44,10 @@ func admitStorageCleanupSettlement(ctx context.Context, deps Deps, record aj.Rec
 	proof := &cleanupSettlement{AllocationID: record.ID, Attempt: record.ActiveAttempt(), Steps: map[string]string{}, RecoveredTask: recovered}
 	var upids []string
 	admitted := ""
+	// A cleanup that closed the root step's attempt and stopped before it
+	// finalized left that step settled by the attempt's completion. The rerun
+	// admits it again, so it proves absence afresh before it finalizes.
+	closedRoot := cleanupClosedUnsubmittedRoot(record)
 	for i := range record.Steps {
 		original := &record.Steps[i]
 		effective := *original
@@ -50,7 +55,8 @@ func admitStorageCleanupSettlement(ctx context.Context, deps Deps, record aj.Rec
 			effective = *recovered
 		}
 		step := &effective
-		if step.State == aj.Observed || storageDecisionClosedAttemptStepSettled(record, *step) {
+		reopened := closedRoot && step.Attempt == record.ActiveAttempt()
+		if step.State == aj.Observed || !reopened && storageDecisionClosedAttemptStepSettled(record, *step) {
 			continue
 		}
 		if step.UPID != "" {
@@ -71,6 +77,12 @@ func admitStorageCleanupSettlement(ctx context.Context, deps Deps, record aj.Rec
 			proof.SharedPoolOnly = pool
 		} else {
 			switch {
+			case reopened || cleanupUnsubmittedRoot(*step, record):
+				if proof.UnsubmittedRoot != nil {
+					return ctx, nil, storageRefusal("cleanup requires a unique unsubmitted root step")
+				}
+				root := *step
+				proof.UnsubmittedRoot = &root
 			case cleanupPendingHAPurge(*step, record):
 				proof.CompletedHAPurges = append(proof.CompletedHAPurges, *step)
 			case cleanupPendingVMDeletion(*step, record):
@@ -113,6 +125,9 @@ func admitStorageCleanupSettlement(ctx context.Context, deps Deps, record aj.Rec
 	}
 	proof.TaskObservation, err = pve.ObserveStorageCleanupAllocationTasks(ctx, deps.PVE, nodes, upids, rootTasks)
 	if err != nil {
+		if proof.UnsubmittedRoot != nil {
+			return ctx, nil, unsubmittedRootTaskRefusal(*proof.UnsubmittedRoot, err)
+		}
 		return ctx, nil, err
 	}
 	return context.WithValue(ctx, cleanupSettlementKey{}, proof), proof, nil
@@ -267,9 +282,21 @@ func storageOperationSettled(ctx context.Context, operation string, record aj.Re
 	return nil
 }
 
-func storageCleanupPendingOwnership(ctx context.Context, deps Deps, journal *aj.Journal, record aj.Record, settlement *cleanupSettlement, ownership aj.Verification) (aj.Verification, error) {
+func storageCleanupPendingOwnership(
+	ctx context.Context,
+	deps Deps,
+	journal *aj.Journal,
+	record aj.Record,
+	report StorageAllocationAudit,
+	settlement *cleanupSettlement,
+	ownership aj.Verification,
+) (aj.Verification, error) {
 	if settlement == nil {
 		return ownership, nil
+	}
+	if settlement.UnsubmittedRoot != nil {
+		root, nodes := *settlement.UnsubmittedRoot, settlement.TaskObservation.Nodes
+		return observeUnsubmittedRootAbsence(ctx, deps, record, root, nodes, report, unsubmittedRootAllTasks)
 	}
 	for index := range settlement.CompletedHAPurges {
 		step := &settlement.CompletedHAPurges[index]
@@ -381,7 +408,15 @@ func observeCleanupDeletedTarget(ctx context.Context, deps Deps, target aj.Targe
 }
 
 func cleanupCanFinalizeDirectly(record aj.Record, settlement *cleanupSettlement) bool {
-	return len(record.Steps) == 0 || settlement != nil && (settlement.CompletedDeletion != nil && record.Kind == "disk" || settlement.SharedPoolOnly != "")
+	if len(record.Steps) == 0 {
+		return true
+	}
+	if settlement == nil {
+		return false
+	}
+	return settlement.CompletedDeletion != nil && record.Kind == "disk" ||
+		settlement.SharedPoolOnly != "" ||
+		settlement.UnsubmittedRoot != nil
 }
 
 func cleanupVolumeVMID(volume string) (int, bool) {

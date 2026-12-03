@@ -39,7 +39,13 @@ func runStorageJournal(args []string, stdout, stderr io.Writer, opts runOptions)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "CPI JSON configuration; audit compares the recorded entry bindings against its job-level values only, never against a cpi_config entry")
 	authority := fs.String("authority-id", "", "stable operator identifier for this journal writer")
-	remoteTasksSettled := fs.Bool("remote-tasks-settled", false, "attest that every request and task the previous writer sent to PVE, including synchronous config writes that start no task and unknown-response submissions, finished before this audit")
+	remoteTasksSettled := fs.Bool("remote-tasks-settled", false,
+		"attest that every request and task the previous writer sent to PVE, including synchronous config writes "+
+			"that start no task and unknown-response submissions, finished before this audit; "+
+			"cleanup of a root clone or import that PVE never answered with a task also needs "+
+			"previous-writer-fenced and authority-id, refuses for 15 minutes after the record's last write, "+
+			"and settles only when every node's active task list is empty and no guest, "+
+			"volume, or HA resource holds the VMID")
 	recoveredTaskEvidence := fs.String("recovered-task-evidence", "", "private retained original request/response receipt for this exact step")
 	recoveredTaskStep := fs.String("recovered-task-step", "", "exact unknown step whose task response was independently recovered")
 	recoveredTaskUPID := fs.String("recovered-task-upid", "", "independently recovered UPID, verified against the exact step and live PVE task")

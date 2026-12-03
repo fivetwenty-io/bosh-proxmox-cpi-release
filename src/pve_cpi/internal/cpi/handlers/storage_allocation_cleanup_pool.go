@@ -108,7 +108,9 @@ func observePoolOnlyStorageAbsent(ctx context.Context, deps Deps, target storage
 		owner, _ := pve.EmbeddedDiskVMID(item.VolID)
 		name := bare[strings.LastIndex(bare, "/")+1:]
 		if item.VMID == vmid || owner == vmid || strings.HasPrefix(bare, strconv.Itoa(vmid)+"/") || strings.HasPrefix(name, "vm-"+strconv.Itoa(vmid)+"-") {
-			return storageRefusal("pool-only cleanup found artifact for planned VM identity")
+			return storageRefusalf(
+				"pool-only cleanup found artifact for planned VM identity: volume %s on node %s storage %s",
+				item.VolID, target.node, target.storage)
 		}
 	}
 	return nil

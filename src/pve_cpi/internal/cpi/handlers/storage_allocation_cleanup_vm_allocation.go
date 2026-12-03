@@ -67,6 +67,13 @@ func cleanupPendingVMAllocation(step aj.Step, record aj.Record) bool {
 	} else if step.Target.IntendedVolume != "" {
 		return false
 	}
+	return cleanupRoleChargesMatchPlan(step, plan, role)
+}
+
+// cleanupRoleChargesMatchPlan reports whether step charges exactly the plan's
+// charges for role, in any order, each still unacquired and fully
+// outstanding.
+func cleanupRoleChargesMatchPlan(step aj.Step, plan *StorageAllocationPlan, role string) bool {
 	var expected []aj.Charge
 	for index := range plan.Charges {
 		charge := &plan.Charges[index]
