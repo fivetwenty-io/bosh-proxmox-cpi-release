@@ -129,3 +129,92 @@ func TestManagedVMRootRefusedBeforeSendKeepsCause(t *testing.T) {
 		t.Fatalf("error lost the Definite mark: %v", err)
 	}
 }
+
+// rootStepFailureClient lets the root call succeed and fails a later write
+// inside createManagedVMRoot: the pool create before the root call, or the
+// config write that follows a clone.
+type rootStepFailureClient struct {
+	pve.Client
+	poolErr, configErr error
+}
+
+type rootStepFailurePools struct {
+	pve.PoolService
+	err error
+}
+
+type rootStepFailureNodes struct {
+	nodes.Service
+	err error
+}
+
+// Pools answers only CreatePool; the guard fixture has no pool service.
+func (c *rootStepFailureClient) Pools() pve.PoolService {
+	return &rootStepFailurePools{err: c.poolErr}
+}
+
+func (c *rootStepFailureClient) Nodes() nodes.Service {
+	return &rootStepFailureNodes{Service: c.Client.Nodes(), err: c.configErr}
+}
+
+func (p *rootStepFailurePools) CreatePool(context.Context, string, string) error { return p.err }
+
+// GetPoolComment reports the pool as missing, so the guard sends the create.
+func (p *rootStepFailurePools) GetPoolComment(context.Context, string) (string, bool, error) {
+	return "", false, nil
+}
+
+func (n *rootStepFailureNodes) UpdateQemuConfig(ctx context.Context, node, vmid string, params *nodes.UpdateQemuConfigParams) error {
+	if n.err != nil {
+		return n.err
+	}
+	return n.Service.UpdateQemuConfig(ctx, node, vmid, params)
+}
+
+// TestManagedVMRootStepFailureNamesReconciliationOnce covers a failure in a
+// guarded write that is not the root call itself. The guard flattens that
+// failure into its own reconciliation error, so the root creation error must
+// not wrap it in a second "requires reconciliation" phrase.
+func TestManagedVMRootStepFailureNamesReconciliationOnce(t *testing.T) {
+	unanswered := &sdkerrors.APIError{HTTPCode: 596, Message: "Connection timed out"}
+	for _, tc := range []struct {
+		name  string
+		root  managedVMGuardCase
+		pool  string
+		fails rootStepFailureClient
+	}{
+		{name: "config write after clone", root: managedVMGuardCase{clone: true},
+			fails: rootStepFailureClient{configErr: unanswered}},
+		{name: "pool create before import", pool: "bosh-pool",
+			fails: rootStepFailureClient{poolErr: unanswered}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fixture, _, _ := newManagedVMGuardCase(t, tc.root)
+			m.shape.vmPool = tc.pool
+			client := tc.fails
+			client.Client = fixture
+			m.deps.PVE = &client
+			m.guard = nil
+			if err := m.newGuard(); err != nil {
+				t.Fatal(err)
+			}
+			_, err := m.execute(context.Background(), nil)
+			if err == nil {
+				t.Fatal("root step failure returned no error")
+			}
+			if n := strings.Count(err.Error(), "requires reconciliation"); n != 1 {
+				t.Fatalf("\"requires reconciliation\" appears %d times in %q", n, err)
+			}
+			if !strings.Contains(err.Error(), "Connection timed out") {
+				t.Fatalf("error %q lost the PVE cause", err)
+			}
+			var typed *cpierrors.Error
+			if !errors.As(err, &typed) || typed.OkToRetry() || !cpierrors.IsDefinite(err) {
+				t.Fatalf("error lost its type or marks: %#v", err)
+			}
+			if record := m.handle.Record(); record.State != aj.ReconciliationRequired {
+				t.Fatalf("record = %s, want reconciliation_required", record.State)
+			}
+		})
+	}
+}

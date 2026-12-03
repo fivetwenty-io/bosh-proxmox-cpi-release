@@ -335,10 +335,13 @@ func (m *managedVMAllocation) execute(ctx context.Context, _ *managedVMObservati
 	}
 	if !m.rootCreated {
 		root, _ := managedVMRoleTarget(m.prepared.plan, storageRoleRoot)
+		m.rootFailure = nil
 		if err := createManagedVMRoot(ctx, guarded, m.parsed, m.shape, root, m.vmid, m.marker); err != nil {
 			// The guard's answer is flattened by finish, so the raw failure it
-			// saw is the cause that keeps the PVE error's chain. When the
-			// guard never ran, such as a refusal before the send, err is it.
+			// saw, in whichever call inside root creation failed, is the cause
+			// that keeps the PVE error's chain without repeating the uncertain
+			// message. When the guard never failed a call, such as a refusal
+			// before the send, err is the cause.
 			cause := m.rootFailure
 			if cause == nil {
 				cause = err

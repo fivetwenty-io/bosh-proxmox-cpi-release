@@ -37,10 +37,12 @@ type managedVMAllocation struct {
 	// moves the resource out of ignored clears it, because the removal of an
 	// active resource undoes no staging.
 	haResourceStaged bool
-	// rootFailure is the error the guard saw when the root creation call
-	// failed. execute reports it as the cause of the root failure, because the
-	// guard's own answer already carries the uncertain message and would
-	// repeat it inside itself.
+	// rootFailure is the raw error the guard saw when a call inside root
+	// creation failed: the pool create, the root call itself, or a config
+	// write that follows it. execute clears it before root creation and
+	// reports it as the cause of the root failure, because the guard's own
+	// answer already carries the uncertain message and would repeat it inside
+	// itself.
 	rootFailure error
 }
 
@@ -82,8 +84,8 @@ func (m *managedVMAllocation) newGuard() error {
 		// PVE answered as informational evidence, saved in the same write that
 		// moves the record to reconciliation_required.
 		var evidence *aj.Verification
+		m.rootFailure = err
 		if managedVMRootCall(call) {
-			m.rootFailure = err
 			if v, ok := rootSubmissionVerification(record, call, token, err); ok {
 				evidence = &v
 				outcome, _ := classifyRootSubmissionFailure(err)
