@@ -118,6 +118,14 @@ func runManagedVMWithRetries(ctx context.Context, deps Deps, journal *aj.Journal
 			// Director's retry resumes this generation.
 			return nil, err
 		}
+		// A failed held-VMID read stops the attempt before the VMID pick, so
+		// it sent nothing to PVE. A rollback and a fallback attempt would spend
+		// the budget on an attempt that changed nothing, and the next attempt
+		// would read the same journal, so the error goes back as it is.
+		var heldRead heldVMIDReadFailure
+		if errors.As(err, &heldRead) {
+			return nil, err
+		}
 		descriptor := m.prepared.plan.VMExecution
 		lastAttempt := descriptor == nil || descriptor.MaxAttempts <= m.handle.Record().ActiveAttempt()+1
 		// A snapshot that blocks a persistent disk's deferred park sits on

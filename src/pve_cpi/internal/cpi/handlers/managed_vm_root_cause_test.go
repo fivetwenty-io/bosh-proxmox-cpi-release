@@ -164,7 +164,8 @@ func (p *rootStepFailurePools) GetPoolComment(context.Context, string) (string, 
 	return "", false, nil
 }
 
-func (n *rootStepFailureNodes) UpdateQemuConfig(ctx context.Context, node, vmid string, params *nodes.UpdateQemuConfigParams) error {
+func (n *rootStepFailureNodes) UpdateQemuConfig(ctx context.Context, node, vmid string,
+	params *nodes.UpdateQemuConfigParams) error {
 	if n.err != nil {
 		return n.err
 	}

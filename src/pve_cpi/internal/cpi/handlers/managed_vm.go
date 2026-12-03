@@ -301,10 +301,11 @@ func (m *managedVMAllocation) execute(ctx context.Context, _ *managedVMObservati
 		// own, such as a planned root step whose create never reached PVE.
 		// It is read here, just before the pick, so the first placement, a
 		// resume, and a retry all see the freshest snapshot. When the read
-		// fails we cannot show that any VMID is free, so the create fails.
-		held, err := m.handle.HeldVMIDs()
+		// fails we cannot show that any VMID is free, so the create fails
+		// with a heldVMIDReadFailure.
+		held, err := managedVMHeldVMIDs(ctx, m.handle)
 		if err != nil {
-			return nil, fmt.Errorf("read the VMIDs that open allocations hold: %w", err)
+			return nil, err
 		}
 		m.vmid, err = pve.NextVMID(ctx, m.deps.PVE, pve.WithRange(rangeStart, rangeEnd),
 			pve.WithNodeImageStorageScan(m.shape.node),

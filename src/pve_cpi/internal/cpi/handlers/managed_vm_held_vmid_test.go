@@ -1,15 +1,18 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	aj "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/config"
+	cpierrors "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/errors"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/log"
 	"github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/api/nodes"
 	sdk "github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/client"
@@ -101,49 +104,106 @@ func TestManagedVMCreateSkipsVMIDHeldByOpenRecord(t *testing.T) {
 	}
 }
 
-// corruptingContext damages every journal record file the first time the
-// create waits on its context after its own record exists. The wait for the
-// node's in-flight slot is the last step before the VMID pick, so the damage
-// lands between the allocation and the held-set read.
-type corruptingContext struct {
-	context.Context
-	journal   *aj.Journal
-	directory string
-	done      bool
-	t         *testing.T
-}
-
-func (c *corruptingContext) Done() <-chan struct{} {
-	if _, found, err := c.journal.InspectVM("entry-agent"); !c.done && err == nil && found {
-		c.done = true
-		if err := filepath.WalkDir(c.directory, func(path string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && strings.HasPrefix(filepath.Base(path), "allocation-") {
-				return os.WriteFile(path, []byte(`{"version":1,"id"`), 0o600)
-			}
-			return err
-		}); err != nil {
-			c.t.Error(err)
-		}
-	}
-	return c.Context.Done()
-}
-
-func TestManagedVMCreateFailsWhenHeldVMIDsCannotBeRead(t *testing.T) {
+// heldVMIDReadCase runs a managed create whose held-VMID read fails the way
+// read describes, with one fallback attempt in the budget so a spent attempt
+// would show. read receives the journal directory and the create's handle.
+func heldVMIDReadCase(t *testing.T,
+	read func(directory string, h *aj.Handle) ([]int, error)) (error, *managedVMEntryClient, aj.Record) {
+	t.Helper()
 	deps, client, directory, args := heldVMIDFixture(t, 8001)
-	deps.Inflight = NewInflightRegistry()
-	deps.Config.MaxInflightPerNode = 1
-	ctx := &corruptingContext{Context: t.Context(), journal: client.journal, directory: directory, t: t}
-	_, err := createVM(ctx, deps, args)
-	if !ctx.done {
-		t.Fatal("the journal was never damaged")
+	fallback := 1
+	deps.Config.Placement.FallbackMax = &fallback
+	seam := func(h *aj.Handle) ([]int, error) { return read(directory, h) }
+	_, err := createVM(withHeldVMIDsReadForTest(t.Context(), seam), deps, args)
+	record, found, inspectErr := client.journal.InspectVM("entry-agent")
+	if inspectErr != nil || !found {
+		t.Fatalf("own record: found=%t err=%v", found, inspectErr)
 	}
+	return err, client, record
+}
+
+// checkHeldVMIDReadFailure checks what every failed held-VMID read leaves:
+// no create sent, no attempt spent, and an error that names the read.
+func checkHeldVMIDReadFailure(t *testing.T, err error, client *managedVMEntryClient, record aj.Record) {
+	t.Helper()
 	if err == nil {
 		t.Fatal("create picked a VMID without reading the held set")
 	}
 	if !strings.Contains(err.Error(), "VMIDs that open allocations hold") {
 		t.Fatalf("error does not come from the held-VMID read: %v", err)
 	}
+	var failure heldVMIDReadFailure
+	if !errors.As(err, &failure) {
+		t.Fatalf("error is not a held-VMID read failure: %#v", err)
+	}
+	// A rollback would add its own outcome to the error, and a refused one
+	// would leave the attempt open, so the text is what shows it never ran.
+	if !strings.HasPrefix(err.Error(), "create_vm could not read the VMIDs") || strings.Contains(err.Error(), "cleanup") {
+		t.Fatalf("the create rolled back an attempt that changed nothing: %v", err)
+	}
 	if client.creates != 0 {
 		t.Fatalf("creates = %d, want 0", client.creates)
+	}
+	if record.ActiveAttempt() != 0 || len(record.Attempts) > 1 ||
+		(len(record.Attempts) == 1 && record.Attempts[0].Completion != nil) {
+		t.Fatalf("a failed held-VMID read spent an attempt: %+v", record.Attempts)
+	}
+	if record.State == aj.ReconciliationRequired {
+		t.Fatalf("a read that changed nothing moved the record to %s", record.State)
+	}
+}
+
+// A corrupt journal record cannot heal on a retry, so the create fails with
+// a permanent error. The read corrupts another agent's record and then runs
+// the real HeldVMIDs, so the journal's own corruption error drives the case.
+func TestManagedVMCreateFailsWhenHeldVMIDsAreCorrupt(t *testing.T) {
+	err, client, record := heldVMIDReadCase(t, func(directory string, h *aj.Handle) ([]int, error) {
+		paths, globErr := filepath.Glob(filepath.Join(directory, "*", "allocation-*.json"))
+		if globErr != nil {
+			return nil, globErr
+		}
+		// The damage lasts only for the read, so the checks that follow can
+		// still inspect the journal.
+		for _, path := range paths {
+			if strings.Contains(path, h.Record().ID) {
+				continue
+			}
+			original, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if writeErr := os.WriteFile(path, []byte(`{"version":1,"id"`), 0o600); writeErr != nil {
+				return nil, writeErr
+			}
+			defer func() {
+				if restoreErr := os.WriteFile(path, original, 0o600); restoreErr != nil {
+					t.Error(restoreErr)
+				}
+			}()
+		}
+		return h.HeldVMIDs()
+	})
+	checkHeldVMIDReadFailure(t, err, client, record)
+	if !errors.Is(err, aj.ErrCorrupt) {
+		t.Fatalf("error lost the journal's corruption error: %v", err)
+	}
+	var typed *cpierrors.Error
+	if !errors.As(err, &typed) || typed.OkToRetry() || !cpierrors.IsType(err, cpierrors.TypeCloud) {
+		t.Fatalf("a corrupt journal must fail permanently: %#v", err)
+	}
+}
+
+// An I/O failure while listing the journal may pass, and nothing was sent,
+// so the create fails with a retriable error.
+func TestManagedVMCreateRetriesWhenHeldVMIDsCannotBeRead(t *testing.T) {
+	ioErr := &fs.PathError{Op: "readdirent", Path: ".", Err: syscall.EIO}
+	err, client, record := heldVMIDReadCase(t, func(string, *aj.Handle) ([]int, error) { return nil, ioErr })
+	checkHeldVMIDReadFailure(t, err, client, record)
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("error lost the I/O cause: %v", err)
+	}
+	var typed *cpierrors.Error
+	if !errors.As(err, &typed) || !typed.OkToRetry() {
+		t.Fatalf("an I/O failure must be retriable: %#v", err)
 	}
 }
