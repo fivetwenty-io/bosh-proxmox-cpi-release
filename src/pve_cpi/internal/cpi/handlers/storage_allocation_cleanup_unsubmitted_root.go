@@ -215,7 +215,13 @@ func unsubmittedRootForeignEvidence(record aj.Record, step aj.Step) bool {
 // ruled out. Under unsubmittedRootOwnTasks the record must hold settling root
 // submission evidence, and the proof reads every node's active tasks for one
 // that could be the root request before it looks for guests and volumes, so a
-// request that finishes between the reads leaves a guest the scan finds.
+// request that finishes between the reads leaves a guest the scan finds. A
+// request that starts after that first read may not have made its guest yet,
+// so after the HA read the proof reads the task lists again: under
+// unsubmittedRootOwnTasks it refuses on a task that could be the root
+// request, and under unsubmittedRootAllTasks, whose admission already
+// required every node's active list to be empty, it refuses on any task. An
+// unreadable list refuses in both scopes.
 func observeUnsubmittedRootAbsence(
 	ctx context.Context,
 	deps Deps,
@@ -274,6 +280,9 @@ func observeUnsubmittedRootAbsence(
 		return aj.Verification{}, storageRefusalf(
 			"unsubmitted root step %s could not read HA resource %s: %s", step.ID, sid, pve.DescribeAuditError(err))
 	}
+	if err := rereadUnsubmittedRootTasks(ctx, deps, record, step, nodes, scope); err != nil {
+		return aj.Verification{}, err
+	}
 	facts := map[string]any{
 		allocationEvidenceOperationField: unsubmittedRootOperation,
 		"allocation_id":                  record.ID,
@@ -304,6 +313,21 @@ func observeUnsubmittedRootAbsence(
 		VMAbsenceVerified:           true,
 		ArtifactDispositionVerified: true,
 	}, nil
+}
+
+// rereadUnsubmittedRootTasks reads the active task lists again after the
+// absence proof's guest, storage, and HA reads, so a root request that started
+// while those reads ran cannot slip past both task reads and the guest scan.
+func rereadUnsubmittedRootTasks(
+	ctx context.Context, deps Deps, record aj.Record, step aj.Step, nodes []string, scope unsubmittedRootTaskScope,
+) error {
+	if scope == unsubmittedRootOwnTasks {
+		return observeRootRequestTasks(ctx, deps, record, step, nodes)
+	}
+	if _, err := pve.ObserveStorageCleanupTasks(ctx, deps.PVE, nodes, nil); err != nil {
+		return unsubmittedRootTaskRefusal(step, err)
+	}
+	return nil
 }
 
 // observeRootRequestTasks reads the active task list of every node and refuses

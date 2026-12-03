@@ -112,12 +112,18 @@ type unsubmittedRootClusterService struct {
 	resource *sdkcluster.GetHaResourcesResponse
 	failure  error
 	reads    []string
+	// onRead, when set, runs on each HA read, so a test can change the
+	// cluster between the proof's first and last reads.
+	onRead func()
 }
 
 func (c *unsubmittedRootClusterService) GetHaResources(
 	_ context.Context, sid string,
 ) (*sdkcluster.GetHaResourcesResponse, error) {
 	c.reads = append(c.reads, sid)
+	if c.onRead != nil {
+		c.onRead()
+	}
 	if c.failure != nil {
 		return nil, c.failure
 	}
