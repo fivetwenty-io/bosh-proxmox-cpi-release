@@ -4,11 +4,13 @@ import "sort"
 
 // HeldVMIDs returns the target VMIDs of every step in every VM record of this
 // namespace whose state is planned, submitted, observed, or
-// reconciliation_required, including the handle's own record. The set is
-// cluster-wide, sorted, and free of duplicates and non-positive values. Disk
-// records are left out because their VMIDs come from a separate synthetic
-// range. A corrupt record fails the read, because a partial scan cannot show
-// that a VMID is free.
+// reconciliation_required, including the handle's own record. The set covers
+// targets on every node, but only the records this journal keeps: a CPI that
+// writes another namespace or another journal directory holds VMIDs this read
+// cannot see, so the set is not cluster-wide. It is sorted and free of
+// duplicates and non-positive values. Disk records are left out because their
+// VMIDs come from a separate synthetic range. A corrupt record fails the read,
+// because a partial scan cannot show that a VMID is free.
 func (h *Handle) HeldVMIDs() ([]int, error) {
 	records, err := h.journal.List()
 	if err != nil {

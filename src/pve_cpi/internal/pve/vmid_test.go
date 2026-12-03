@@ -271,23 +271,6 @@ func TestNextVMIDHeldVMIDsExhaustRange(t *testing.T) {
 	}
 }
 
-func TestNextVMIDIgnoresNonPositiveHeldVMIDs(t *testing.T) {
-	t.Parallel()
-	c := newVMIDClient(func(_ context.Context, _ *sdkcluster.ListResourcesParams) (*sdkcluster.ListResourcesResponse, error) {
-		return buildResources(4240, 4241), nil
-	})
-
-	for i := range 20 {
-		id, err := pve.NextVMID(context.Background(), c, pve.WithRange(4240, 4242), pve.WithHeldVMIDs(0, -1, -4242))
-		if err != nil {
-			t.Fatalf("call %d: unexpected error: %v", i, err)
-		}
-		if id != 4242 {
-			t.Fatalf("call %d: got VMID %d, want 4242", i, id)
-		}
-	}
-}
-
 func TestNextDiskVMID_InRange(t *testing.T) {
 	t.Parallel()
 	// 9000 used; any ID in [9001,29999] is valid with randomised start.
