@@ -56,6 +56,15 @@ func TestGuardWrittenRootFailureSettlesAsUnsubmittedRoot(t *testing.T) {
 				if len(stripped.Verifications) == len(record.Verifications) {
 					t.Fatal("the guard recorded no root submission evidence")
 				}
+				// The evidence records every outcome, so its name must not
+				// claim a refusal.
+				for _, v := range record.Verifications {
+					var decoded rootSubmissionEvidence
+					if json.Unmarshal([]byte(v.EvidenceJSON), &decoded) == nil && decoded.Step != "" &&
+						decoded.Operation != "VM root submission outcome" {
+						t.Fatalf("root evidence is named %q", decoded.Operation)
+					}
+				}
 				if !cleanupUnsubmittedRoot(step, stripped) {
 					t.Fatal("the guard's record without its evidence is not an unsubmitted root")
 				}

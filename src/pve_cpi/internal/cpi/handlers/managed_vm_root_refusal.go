@@ -31,8 +31,10 @@ const (
 )
 
 // rootSubmissionOperation names root submission evidence among a record's
-// verifications.
-const rootSubmissionOperation = "VM root submission refused"
+// verifications. The evidence records every outcome, so the name says
+// outcome; a refusal is only one of them. No tagged release wrote an earlier
+// name, so the readers match this one only.
+const rootSubmissionOperation = "VM root submission outcome"
 
 // rootSubmissionEvidence is what PVE answered when a VM root creation request
 // failed while its step was still planned. It is stored as the payload of a
@@ -46,7 +48,12 @@ type rootSubmissionEvidence struct {
 	Call         string                `json:"call"`
 	Outcome      rootSubmissionOutcome `json:"outcome"`
 	HTTPStatus   int                   `json:"http_status,omitempty"`
-	Message      string                `json:"message,omitempty"`
+	// Message is the first line of the error the call failed with, cut to a
+	// bounded length by boundedCause. It carries PVE's own text, so it may
+	// echo values from the request, such as a storage or VM name. Root clone
+	// and create parameters carry no credentials, and the journal directory
+	// is private to the CPI user.
+	Message string `json:"message,omitempty"`
 }
 
 // rootSubmissionRefusalStatus reports whether status is one that PVE gives
@@ -115,7 +122,9 @@ func rootSubmissionVerification(record aj.Record, call ManagedAllocationMutation
 // root submission verification for the step to be informational, to name this
 // record and the step's call, and to hold outcome answered_refusal with a
 // status of 400 to 499 or exactly 500. Any other root submission evidence for
-// the step withdraws the refusal.
+// the step withdraws the refusal. It accepts any 500, so no path that settles
+// a step reads it: the retry and the cleanup read rootSubmissionSettles,
+// which accepts a 500 only for a known pre-fork refusal.
 func rootSubmissionRefusal(record aj.Record, stepID string) (rootSubmissionEvidence, bool) {
 	return rootSubmissionQualifying(record, stepID, false)
 }
