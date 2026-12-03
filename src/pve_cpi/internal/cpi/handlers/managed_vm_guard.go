@@ -70,18 +70,28 @@ func (m *managedVMAllocation) newGuard() error {
 		return m.guard.Err()
 	}
 	guard, err := NewManagedAllocationGuard(m.deps.PVE, ManagedAllocationHooks{Before: m.beforeMutation, After: m.afterMutation, Failed: func(ctx context.Context, call ManagedAllocationMutation, token string, err error) error {
-		if managedVMRootCall(call) {
-			m.rootFailure = err
-		}
+		record := m.handle.Record()
 		fields := []log.Field{
-			log.String("allocation", m.handle.Record().ID), log.String("step", token),
+			log.String("allocation", record.ID), log.String("step", token),
 			log.String("call", call.Service+"."+call.Method), log.Err(err),
 		}
 		if status, answered := pve.AnsweredStatus(err); answered {
 			fields = append(fields, log.Int("http_status", status))
 		}
+		// A root creation step that is still planned with no UPID keeps what
+		// PVE answered as informational evidence, saved in the same write that
+		// moves the record to reconciliation_required.
+		var evidence *aj.Verification
+		if managedVMRootCall(call) {
+			m.rootFailure = err
+			if v, ok := rootSubmissionVerification(record, call, token, err); ok {
+				evidence = &v
+				outcome, _ := classifyRootSubmissionFailure(err)
+				fields = append(fields, log.String("root_submission", string(outcome)))
+			}
+		}
 		m.deps.Log(ctx).Warn("managed VM mutation failed; allocation requires reconciliation", fields...)
-		return storageAllocationUncertainCause(m.handle, "VM "+call.Service+"."+call.Method, err)
+		return storageAllocationUncertainEvidence(m.handle, "VM "+call.Service+"."+call.Method, err, evidence)
 	}, SettleFailedWrite: m.settleFailedWrite})
 	if err != nil {
 		return err

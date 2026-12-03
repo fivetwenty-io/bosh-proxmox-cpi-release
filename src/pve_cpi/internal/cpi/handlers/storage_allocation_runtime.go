@@ -341,6 +341,17 @@ func (b boundedCause) Unwrap() error { return b.err }
 // copies the cause's retriable flag, and a retriable transport error would then
 // turn the uncertain error retriable after the mutation's outcome is unknown.
 func storageAllocationUncertainCause(handle *allocationjournal.Handle, phase string, cause error) error {
+	return storageAllocationUncertainEvidence(handle, phase, cause, nil)
+}
+
+// storageAllocationUncertainEvidence is storageAllocationUncertainCause that
+// also appends evidence, when it is set, to the record's verifications in the
+// same write that moves the record to reconciliation_required. The evidence
+// is informational only. A retained generation never takes it, and a write
+// the journal refuses with the evidence is made again without it, so the
+// evidence never changes the record's state, its reason, or the error.
+func storageAllocationUncertainEvidence(handle *allocationjournal.Handle, phase string, cause error,
+	evidence *allocationjournal.Verification) error {
 	build := func(format string, args ...any) *cpierrors.Error {
 		if cause == nil {
 			return cpierrors.Cloud(format, args...)
@@ -361,7 +372,17 @@ func storageAllocationUncertainCause(handle *allocationjournal.Handle, phase str
 		next = retainedUnsettledNextStep(record)
 	}
 	uncertain := build("allocation %s requires reconciliation at %s%s; no alternate allocation was attempted", record.ID, phase, next)
-	if err := handle.Save(record); err != nil {
+	offered := evidence != nil && !retained
+	var saveErr error
+	if offered {
+		withEvidence := record
+		withEvidence.Verifications = append(slices.Clone(record.Verifications), *evidence)
+		saveErr = handle.Save(withEvidence)
+	}
+	if !offered || saveErr != nil {
+		saveErr = handle.Save(record)
+	}
+	if saveErr != nil {
 		uncertain = build("allocation %s requires reconciliation at %s%s; journal persistence also failed", record.ID, phase, next)
 	}
 	if retained && next == "" {
