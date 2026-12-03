@@ -28,8 +28,8 @@ type unsubmittedRootTaskScope int
 
 const (
 	// unsubmittedRootAllTasks is operator cleanup, whose admission required
-	// every node's active task list to be empty, so the proof reads no task
-	// list itself.
+	// every node's active task list to be empty. The proof reads every list
+	// again after its last cluster read and refuses on any task.
 	unsubmittedRootAllTasks unsubmittedRootTaskScope = iota
 	// unsubmittedRootOwnTasks is a same-agent retry, which cannot wait for an
 	// idle cluster. The proof reads every node's active task list itself and
@@ -152,12 +152,61 @@ func unsubmittedRootStep(step aj.Step, record aj.Record, attempt int) bool {
 // period. A record whose root step holds evidence that PVE answered the
 // request with a refusal, or that the request never left the CPI, has no
 // quiet period, because no request of that attempt can still be in flight.
+// Nor does a record whose attempt a cleanup already closed with a proof
+// observed after the quiet period ended (see unsubmittedRootClosedAfterQuiet).
 func unsubmittedRootQuietUntil(record aj.Record, now time.Time) (time.Time, bool) {
 	until := record.UpdatedAt.Add(unsubmittedRootQuietPeriod)
 	if _, settles := unsubmittedRootSettlingEvidence(record); settles {
 		return until, false
 	}
+	if unsubmittedRootClosedAfterQuiet(record) {
+		return until, false
+	}
 	return until, now.Before(until)
+}
+
+// unsubmittedRootClosedAfterQuiet reports whether record is a closed
+// unsubmitted root whose closing proof was observed at or after the end of
+// the quiet period that applied when the proof ran. The closing write moves
+// UpdatedAt but sends nothing to PVE, so it cannot put a root request back in
+// flight, and a rerun that finalizes after a stop between the two settlement
+// writes need not wait again. The proof must be this record's own absence
+// proof for its lone root step, and its quiet period must be the full period
+// after the write it was observed against.
+func unsubmittedRootClosedAfterQuiet(record aj.Record) bool {
+	if !cleanupClosedUnsubmittedRoot(record) {
+		return false
+	}
+	last := len(record.Attempts) - 1
+	var step *aj.Step
+	for index := range record.Steps {
+		if record.Steps[index].Attempt == last {
+			step = &record.Steps[index]
+		}
+	}
+	if step == nil {
+		return false
+	}
+	var facts struct {
+		Operation       string    `json:"operation"`
+		AllocationID    string    `json:"allocation_id"`
+		Step            string    `json:"step"`
+		VMID            int       `json:"vmid"`
+		RecordUpdatedAt time.Time `json:"record_updated_at"`
+		QuietUntil      time.Time `json:"quiet_until"`
+		ObservedAt      time.Time `json:"observed_at"`
+	}
+	if json.Unmarshal([]byte(record.Attempts[last].Completion.EvidenceJSON), &facts) != nil {
+		return false
+	}
+	if facts.Operation != unsubmittedRootOperation || facts.AllocationID != record.ID || facts.Step != step.ID ||
+		facts.VMID != step.Target.VMID || facts.RecordUpdatedAt.IsZero() {
+		return false
+	}
+	if facts.QuietUntil.Before(facts.RecordUpdatedAt.Add(unsubmittedRootQuietPeriod)) {
+		return false
+	}
+	return !facts.ObservedAt.Before(facts.QuietUntil)
 }
 
 // unsubmittedRootSettlingEvidence returns the evidence recorded for the lone
