@@ -61,6 +61,12 @@ type managedVMGuardNodes struct {
 	f *managedVMGuardFixture
 }
 
+// ListNodes answers the one fixture node, which the unsubmitted root cleanup
+// reads before it observes the cluster's tasks.
+func (n *managedVMGuardNodes) ListNodes(context.Context) (*nodes.ListNodesResponse, error) {
+	return &nodes.ListNodesResponse{json.RawMessage(`{"node":"n1"}`)}, nil
+}
+
 func (f *managedVMGuardFixture) StorageAuditVisibility(context.Context) error {
 	f.visibilityChecks++
 	return f.visibilityErr
@@ -308,6 +314,18 @@ func newManagedVMGuardCase(t *testing.T, tc managedVMGuardCase) (*managedVMAlloc
 			t.Error(err)
 		}
 	})
+	shape := &createVMShape{node: plan.Node, vmStorage: plan.Targets[0].StorageID, vmDiskFormat: "qcow2", rootDiskKey: "virtio0", rootDiskGiB: 8, cores: 2, sockets: 1, memMiB: 1024}
+	if tc.ephemeral {
+		target, _ := managedVMRoleTarget(plan, storageRoleEphemeral)
+		shape.ephemeralDiskGiB = 2
+		shape.ephemeralStorage = target.StorageID
+	}
+	// Production freezes the VM execution before it writes the intent, and
+	// the cleanup's unsubmitted root check reads that frozen execution.
+	plan.VMExecution, err = freezeManagedVMExecution(req.Selection.Policy, shape)
+	if err != nil {
+		t.Fatal(err)
+	}
 	intent, err := storageJournalIntent("create_vm", []json.RawMessage{json.RawMessage(`{}`)}, req.Selection, snapshot, plan)
 	if err != nil {
 		t.Fatal(err)
@@ -333,12 +351,6 @@ func newManagedVMGuardCase(t *testing.T, tc managedVMGuardCase) (*managedVMAlloc
 	}
 	if tc.iso {
 		parsed.networks = map[string]createVMNetworkSpec{"default": {Type: "dynamic"}}
-	}
-	shape := &createVMShape{node: plan.Node, vmStorage: plan.Targets[0].StorageID, vmDiskFormat: "qcow2", rootDiskKey: "virtio0", rootDiskGiB: 8, cores: 2, sockets: 1, memMiB: 1024}
-	if tc.ephemeral {
-		target, _ := managedVMRoleTarget(plan, storageRoleEphemeral)
-		shape.ephemeralDiskGiB = 2
-		shape.ephemeralStorage = target.StorageID
 	}
 	m, err := newManagedVMAllocation(deps, parsed, shape, &managedVMPlan{selection: req.Selection, collector: collector, inventory: snapshot, plan: plan, ledger: ledger}, handle)
 	if err != nil {
