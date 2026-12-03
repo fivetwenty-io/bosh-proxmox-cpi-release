@@ -327,7 +327,14 @@ func (m *managedVMAllocation) execute(ctx context.Context, _ *managedVMObservati
 	if !m.rootCreated {
 		root, _ := managedVMRoleTarget(m.prepared.plan, storageRoleRoot)
 		if err := createManagedVMRoot(ctx, guarded, m.parsed, m.shape, root, m.vmid, m.marker); err != nil {
-			return nil, storageAllocationUncertain(m.handle, "VM root creation")
+			// The guard's answer is flattened by finish, so the raw failure it
+			// saw is the cause that keeps the PVE error's chain. When the
+			// guard never ran, such as a refusal before the send, err is it.
+			cause := m.rootFailure
+			if cause == nil {
+				cause = err
+			}
+			return nil, storageAllocationUncertainCause(m.handle, "VM root creation", cause)
 		}
 	}
 	// The common post-create path owns no rollback; every nested write is

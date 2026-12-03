@@ -9,6 +9,7 @@ import (
 	"time"
 
 	aj "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
+	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/log"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/pve"
 	inv "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/storageinventory"
 )
@@ -36,6 +37,17 @@ type managedVMAllocation struct {
 	// moves the resource out of ignored clears it, because the removal of an
 	// active resource undoes no staging.
 	haResourceStaged bool
+	// rootFailure is the error the guard saw when the root creation call
+	// failed. execute reports it as the cause of the root failure, because the
+	// guard's own answer already carries the uncertain message and would
+	// repeat it inside itself.
+	rootFailure error
+}
+
+// managedVMRootCall reports whether call creates the VM's root.
+func managedVMRootCall(call ManagedAllocationMutation) bool {
+	method := call.Service + "." + call.Method
+	return method == managedVMCallCreate || method == managedVMCallClone
 }
 
 func (m *managedVMAllocation) revalidate(ctx context.Context) error {
@@ -57,8 +69,19 @@ func (m *managedVMAllocation) newGuard() error {
 	if m.guard != nil {
 		return m.guard.Err()
 	}
-	guard, err := NewManagedAllocationGuard(m.deps.PVE, ManagedAllocationHooks{Before: m.beforeMutation, After: m.afterMutation, Failed: func(_ context.Context, call ManagedAllocationMutation, _ string, _ error) error {
-		return storageAllocationUncertain(m.handle, "VM "+call.Service+"."+call.Method)
+	guard, err := NewManagedAllocationGuard(m.deps.PVE, ManagedAllocationHooks{Before: m.beforeMutation, After: m.afterMutation, Failed: func(ctx context.Context, call ManagedAllocationMutation, token string, err error) error {
+		if managedVMRootCall(call) {
+			m.rootFailure = err
+		}
+		fields := []log.Field{
+			log.String("allocation", m.handle.Record().ID), log.String("step", token),
+			log.String("call", call.Service+"."+call.Method), log.Err(err),
+		}
+		if status, answered := pve.AnsweredStatus(err); answered {
+			fields = append(fields, log.Int("http_status", status))
+		}
+		m.deps.Log(ctx).Warn("managed VM mutation failed; allocation requires reconciliation", fields...)
+		return storageAllocationUncertainCause(m.handle, "VM "+call.Service+"."+call.Method, err)
 	}, SettleFailedWrite: m.settleFailedWrite})
 	if err != nil {
 		return err

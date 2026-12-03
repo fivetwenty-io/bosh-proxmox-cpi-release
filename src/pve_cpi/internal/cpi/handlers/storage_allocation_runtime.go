@@ -9,6 +9,8 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
 	cpierrors "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/errors"
@@ -303,8 +305,50 @@ func markStepObserved(record *allocationjournal.Record, id string, volumes []str
 // settlement check, so the error is marked and names that step and what
 // settles it.
 func storageAllocationUncertain(handle *allocationjournal.Handle, phase string) error {
+	return storageAllocationUncertainCause(handle, phase, nil)
+}
+
+// storageAllocationUncertainCauseMaxBytes bounds the cause text an uncertain
+// error carries, so a long multi-line PVE answer cannot flood a log or a
+// director task record.
+const storageAllocationUncertainCauseMaxBytes = 512
+
+// boundedCause keeps an error's chain reachable through Unwrap and limits its
+// text to the first line, cut to storageAllocationUncertainCauseMaxBytes.
+type boundedCause struct{ err error }
+
+func (b boundedCause) Error() string {
+	text := b.err.Error()
+	if i := strings.IndexByte(text, '\n'); i >= 0 {
+		text = text[:i]
+	}
+	if len(text) > storageAllocationUncertainCauseMaxBytes {
+		text = text[:storageAllocationUncertainCauseMaxBytes]
+		for len(text) > 0 && !utf8.ValidString(text) {
+			text = text[:len(text)-1]
+		}
+	}
+	return text
+}
+
+func (b boundedCause) Unwrap() error { return b.err }
+
+// storageAllocationUncertainCause is storageAllocationUncertain for a failure
+// whose cause the caller holds. It returns the same error with the same type
+// and marks, and its text continues with the cause so an operator can see why
+// the step failed. A nil cause gives exactly the error storageAllocationUncertain
+// always gave. The cause is wrapped with WrapAs and not Wrap, because Wrap
+// copies the cause's retriable flag, and a retriable transport error would then
+// turn the uncertain error retriable after the mutation's outcome is unknown.
+func storageAllocationUncertainCause(handle *allocationjournal.Handle, phase string, cause error) error {
+	build := func(format string, args ...any) *cpierrors.Error {
+		if cause == nil {
+			return cpierrors.Cloud(format, args...)
+		}
+		return cpierrors.WrapAs(boundedCause{cause}, cpierrors.TypeCloud, fmt.Sprintf(format, args...))
+	}
 	if handle == nil {
-		return cpierrors.Definite(cpierrors.Cloud("storage allocation requires reconciliation at %s", phase))
+		return cpierrors.Definite(build("storage allocation requires reconciliation at %s", phase))
 	}
 	record := handle.Record()
 	retained := record.State == allocationjournal.VMDeletedRetained
@@ -316,9 +360,9 @@ func storageAllocationUncertain(handle *allocationjournal.Handle, phase string) 
 	if retained {
 		next = retainedUnsettledNextStep(record)
 	}
-	uncertain := cpierrors.Cloud("allocation %s requires reconciliation at %s%s; no alternate allocation was attempted", record.ID, phase, next)
+	uncertain := build("allocation %s requires reconciliation at %s%s; no alternate allocation was attempted", record.ID, phase, next)
 	if err := handle.Save(record); err != nil {
-		uncertain = cpierrors.Cloud("allocation %s requires reconciliation at %s%s; journal persistence also failed", record.ID, phase, next)
+		uncertain = build("allocation %s requires reconciliation at %s%s; journal persistence also failed", record.ID, phase, next)
 	}
 	if retained && next == "" {
 		return uncertain
