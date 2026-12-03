@@ -1,0 +1,486 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	aj "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
+	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/config"
+	cpierrors "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/errors"
+	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/log"
+	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/pve"
+	"github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/api/cluster"
+	"github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/api/nodes"
+	"github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/api/qemu"
+	sdk "github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/client"
+	sdkerrors "github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/errors"
+)
+
+// retryRootClient is the managed create fixture with a root call that fails
+// as a test needs, plus the LXC, task, and HA reads the retry's absence proof
+// makes, each with a failure knob.
+type retryRootClient struct {
+	*managedVMEntryClient
+	rootErrs  []error
+	rootCalls int
+	active    map[string][]string
+	taskErr   error
+	taskReads []string
+	lxc       []int
+	lxcErr    error
+	haPresent bool
+	haErr     error
+	haReads   int
+}
+
+func (c *retryRootClient) QEMU() qemu.Service {
+	inner, _ := c.managedVMEntryClient.QEMU().(*managedVMEntryQEMU)
+	return &retryRootQEMU{managedVMEntryQEMU: inner, c: c}
+}
+
+func (c *retryRootClient) Nodes() nodes.Service {
+	inner, _ := c.managedVMEntryClient.Nodes().(*managedVMEntryNodes)
+	return &retryRootNodes{managedVMEntryNodes: inner, c: c}
+}
+
+func (c *retryRootClient) Cluster() cluster.Service {
+	inner, _ := c.managedVMEntryClient.Cluster().(*managedVMEntryCluster)
+	return &retryRootCluster{managedVMEntryCluster: inner, c: c}
+}
+
+type retryRootQEMU struct {
+	*managedVMEntryQEMU
+	c *retryRootClient
+}
+
+// Create fails with the next queued error, and goes to the fixture once the
+// queue is empty.
+func (q *retryRootQEMU) Create(ctx context.Context, node string, params map[string]any) (string, error) {
+	q.c.rootCalls++
+	if len(q.c.rootErrs) > 0 {
+		err := q.c.rootErrs[0]
+		q.c.rootErrs = q.c.rootErrs[1:]
+		return "", err
+	}
+	return q.managedVMEntryQEMU.Create(ctx, node, params)
+}
+
+type retryRootNodes struct {
+	*managedVMEntryNodes
+	c *retryRootClient
+}
+
+func (n *retryRootNodes) ListLxc(context.Context, string) (*nodes.ListLxcResponse, error) {
+	if n.c.lxcErr != nil {
+		return nil, n.c.lxcErr
+	}
+	rows := nodes.ListLxcResponse{}
+	for _, vmid := range n.c.lxc {
+		raw, err := json.Marshal(map[string]any{"vmid": vmid, "status": "stopped"})
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, raw)
+	}
+	return &rows, nil
+}
+
+func (n *retryRootNodes) ListTasks(
+	_ context.Context, node string, params *nodes.ListTasksParams,
+) (*nodes.ListTasksResponse, error) {
+	return activeTaskRows(node, params, n.c.active[node], n.c.taskErr, &n.c.taskReads)
+}
+
+type retryRootCluster struct {
+	*managedVMEntryCluster
+	c *retryRootClient
+}
+
+func (r *retryRootCluster) GetHaResources(ctx context.Context, sid string) (*cluster.GetHaResourcesResponse, error) {
+	r.c.haReads++
+	if r.c.haErr != nil {
+		return nil, r.c.haErr
+	}
+	if r.c.haPresent {
+		return &cluster.GetHaResourcesResponse{}, nil
+	}
+	return r.managedVMEntryCluster.GetHaResources(ctx, sid)
+}
+
+type retryRootCase struct {
+	deps      Deps
+	client    *retryRootClient
+	journal   *aj.Journal
+	directory string
+	args      []json.RawMessage
+	failed    aj.Record
+}
+
+// retryRootFixture builds a managed import create whose VMID range holds
+// exactly two IDs, and runs the first create_vm, whose root call fails with
+// rootErr. fallback is the placement fallback budget, and nil leaves the
+// default of no fallback.
+func retryRootFixture(t *testing.T, fallback *int, rootErr error) *retryRootCase {
+	t.Helper()
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.CPIConfig{
+		Node: "n1", VMStorage: "a", EphemeralStorageSet: "E",
+		StoragePlacementNamespace: "namespace", StorageAllocationJournalDir: directory,
+		AgentMode: config.AgentModeNoAgent, StemcellStrategy: config.StemcellStrategyImport,
+		Placement: &config.PlacementConfig{FallbackMax: fallback},
+		StorageSets: map[string]config.StorageSet{"E": {
+			Names:    []string{"a", "b"},
+			Strategy: config.StoragePlacementStrategy{Name: "spread", Version: 1},
+		}},
+	}
+	cfg.VMIDRangeStart, cfg.VMIDRangeEnd = 8000, 8001
+	enrollment := aj.Enrollment{
+		ClusterID: "pve-root-ca-sha256:" + strings.Repeat("ab", 32), AuthorityID: "authority", AuditID: "audit",
+		CompleteHistoricalAudit: true, PreviousWriterFenced: true,
+	}
+	journal, err := aj.Initialize(t.Context(), directory, cfg.StoragePlacementNamespace, enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := journal.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	state := &managedDiskTestState{volumes: map[string]*nodes.GetStorageContentResponse{
+		"a:import/stemcell.qcow2": {Size: sdk.PVEInt(1 << 30), Format: "qcow2"},
+	}}
+	state.configs = map[int]map[string]any{}
+	client := &retryRootClient{
+		managedVMEntryClient: &managedVMEntryClient{
+			diagnosticVMClient: diagnosticVMClient{managedDiskTestPVE{state: state}}, journal: journal,
+		},
+		rootErrs: []error{rootErr},
+		active:   map[string][]string{},
+	}
+	args := []json.RawMessage{
+		json.RawMessage(`"entry-agent"`), json.RawMessage(`":heavy:a:import/stemcell.qcow2"`),
+		json.RawMessage(`{"cpu":1,"ram":1024,"root_disk_size":1024}`), json.RawMessage(`{}`),
+		json.RawMessage(`[]`), json.RawMessage(`{}`),
+	}
+	c := &retryRootCase{
+		deps:   Deps{Config: cfg, PVE: client, Logger: log.NewNopLogger()},
+		client: client, journal: journal, directory: directory, args: args,
+	}
+	if _, err := createVM(t.Context(), c.deps, args); err == nil {
+		t.Fatal("the first create_vm survived a failed root call")
+	}
+	c.failed = c.record(t)
+	if c.failed.State != aj.ReconciliationRequired || len(c.failed.Steps) != 1 ||
+		c.failed.Steps[0].State != aj.Planned || c.failed.Steps[0].UPID != "" ||
+		c.failed.Steps[0].Kind != managedVMStepCreate || client.creates != 0 || client.rootCalls != 1 {
+		t.Fatalf("failed root call left %+v, creates=%d roots=%d", c.failed, client.creates, client.rootCalls)
+	}
+	return c
+}
+
+func (c *retryRootCase) record(t *testing.T) aj.Record {
+	t.Helper()
+	record, found, err := c.journal.InspectVM("entry-agent")
+	if err != nil || !found {
+		t.Fatalf("record not found: %v", err)
+	}
+	return record
+}
+
+func (c *retryRootCase) vmid() int { return c.failed.Steps[0].Target.VMID }
+
+// refuse runs create_vm again and requires a definite, non-retryable cloud
+// refusal that names the cleanup command and the step, with the journal and
+// PVE left as they were.
+func (c *retryRootCase) refuse(t *testing.T, want ...string) string {
+	t.Helper()
+	before := diagnosticFiles(t, c.directory)
+	creates, roots := c.client.creates, c.client.rootCalls
+	_, err := createVM(t.Context(), c.deps, c.args)
+	if err == nil {
+		t.Fatal("create_vm retried a root step without proof")
+	}
+	var cloud *cpierrors.Error
+	if !errors.As(err, &cloud) || cloud.Type() != cpierrors.TypeCloud || cloud.OkToRetry() ||
+		!cpierrors.IsDefinite(err) {
+		t.Fatalf("refusal is not a definite cloud error: %T %v", err, err)
+	}
+	text := err.Error()
+	t.Log(text)
+	for _, part := range append([]string{"attempt-0-step-0", "vm.QEMU.Create"}, want...) {
+		if !strings.Contains(text, part) {
+			t.Fatalf("refusal %q does not name %q", text, part)
+		}
+	}
+	if !reflect.DeepEqual(before, diagnosticFiles(t, c.directory)) {
+		t.Fatal("a refused retry changed the journal")
+	}
+	if c.client.creates != creates || c.client.rootCalls != roots {
+		t.Fatal("a refused retry sent a root call")
+	}
+	return text
+}
+
+func TestManagedVMResumeSettlesAnsweredRootRefusal(t *testing.T) {
+	locked := &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"}
+	forbidden := &sdkerrors.PermissionError{
+		APIError: sdkerrors.APIError{HTTPCode: 403, Message: "Permission check failed"},
+	}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		outcome rootSubmissionOutcome
+	}{
+		{"answered 500 locked", locked, rootSubmissionRefused},
+		{"answered 403", forbidden, rootSubmissionRefused},
+		{"not sent", fmt.Errorf("client refused before sending: %w", pve.ErrMutationNotAttempted),
+			rootSubmissionNotSent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			one := 1
+			c := retryRootFixture(t, &one, tc.err)
+			if _, ok := rootSubmissionSettles(c.failed, "attempt-0-step-0"); !ok {
+				t.Fatal("the failed create did not record settling evidence")
+			}
+			result, err := createVM(t.Context(), c.deps, c.args)
+			if err != nil {
+				t.Fatalf("retry did not settle the refused root step: %v", err)
+			}
+			values, ok := result.([]any)
+			if !ok || len(values) == 0 {
+				t.Fatalf("unexpected result %v", result)
+			}
+			vmid, err := returnedVMID(values[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if vmid == c.vmid() || (vmid != 8000 && vmid != 8001) {
+				t.Fatalf("retry reused or left the range: old %d new %d", c.vmid(), vmid)
+			}
+			if c.client.creates != 1 || c.client.rootCalls != 2 {
+				t.Fatalf("creates=%d roots=%d", c.client.creates, c.client.rootCalls)
+			}
+			record := c.record(t)
+			if record.State != aj.ReadyToReturn || len(record.Attempts) != 2 {
+				t.Fatalf("record %s with %d attempts", record.State, len(record.Attempts))
+			}
+			completion := record.Attempts[0].Completion
+			if completion == nil || !completion.NoSubmissionVerified || !completion.AbsenceVerified ||
+				!strings.Contains(completion.EvidenceJSON, `"task_scope":"root_request_tasks_absent"`) {
+				t.Fatalf("first attempt not closed as unsubmitted: %+v", completion)
+			}
+			if !slices.Contains(c.client.taskReads, fmt.Sprintf("n1/%d", c.vmid())) || c.client.haReads == 0 {
+				t.Fatalf("retry skipped the task or HA read: tasks %v ha %d", c.client.taskReads, c.client.haReads)
+			}
+			again, err := createVM(t.Context(), c.deps, c.args)
+			if err != nil || !reflect.DeepEqual(again, result) || c.client.creates != 1 {
+				t.Fatalf("the settled generation did not resume: %v %v", again, err)
+			}
+		})
+	}
+}
+
+func TestManagedVMResumeRefusesWithoutAnsweredRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"answered 500 by a proxy", &sdkerrors.APIError{HTTPCode: 500, Message: "upstream connect error"}},
+		{"answered 502", &sdkerrors.APIError{HTTPCode: 502, Message: "Bad Gateway"}},
+		{"answered 595", &sdkerrors.APIError{HTTPCode: 595, Message: "Connection refused"}},
+		{"transport", errors.New("connection reset by peer")},
+		{"deadline", fmt.Errorf("root call: %w", context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			one := 1
+			c := retryRootFixture(t, &one, tc.err)
+			c.refuse(t, "storage-journal cleanup")
+			if c.client.haReads != 0 || len(c.client.taskReads) != 0 {
+				t.Fatal("a retry with no settling evidence read PVE for absence")
+			}
+		})
+	}
+}
+
+// stripRootEvidence rewrites the record file without its root submission
+// evidence, which is the shape a release before the evidence existed left.
+func (c *retryRootCase) stripRootEvidence(t *testing.T) {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(c.directory, "*", "allocation-"+c.failed.ID+".json"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("record file: %v %v", paths, err)
+	}
+	raw, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Version int             `json:"version"`
+		SHA256  string          `json:"sha256"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(envelope.Payload))
+	decoder.UseNumber()
+	var doc map[string]any
+	if err := decoder.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	kept := []any{}
+	verifications, _ := doc["verifications"].([]any)
+	for _, v := range verifications {
+		entry, _ := v.(map[string]any)
+		payload, _ := entry["evidence_json"].(string)
+		if !strings.Contains(payload, rootSubmissionOperation) {
+			kept = append(kept, v)
+		}
+	}
+	if len(kept) == len(verifications) {
+		t.Fatal("the record held no root submission evidence to strip")
+	}
+	doc["verifications"] = kept
+	if envelope.Payload, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(envelope.Payload)
+	envelope.SHA256 = hex.EncodeToString(sum[:])
+	if raw, err = json.Marshal(envelope); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths[0], raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rootSubmissionSettles(c.record(t), "attempt-0-step-0"); ok {
+		t.Fatal("stripped record still settles")
+	}
+}
+
+func TestManagedVMResumeRefusesRecordWithoutEvidence(t *testing.T) {
+	one := 1
+	c := retryRootFixture(t, &one, &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"})
+	c.stripRootEvidence(t)
+	c.refuse(t, "storage-journal cleanup")
+	if c.client.haReads != 0 || len(c.client.taskReads) != 0 {
+		t.Fatal("a retry with no evidence read PVE for absence")
+	}
+}
+
+func TestManagedVMResumeRefusesRootWithRemains(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*retryRootCase)
+		want  string
+	}{
+		{"guest at the VMID", func(c *retryRootCase) {
+			c.client.state.configs[c.vmid()] = map[string]any{"name": "stranger"}
+		}, ""},
+		{"LXC guest at the VMID", func(c *retryRootCase) { c.client.lxc = []int{c.vmid()} }, ""},
+		{"volume of the VMID", func(c *retryRootCase) {
+			volume := fmt.Sprintf("a:%d/vm-%d-disk-0.qcow2", c.vmid(), c.vmid())
+			c.client.state.volumes[volume] = &nodes.GetStorageContentResponse{Size: sdk.PVEInt(1 << 30),
+				Format: "qcow2"}
+		}, ""},
+		{"HA resource", func(c *retryRootCase) { c.client.haPresent = true }, ""},
+		{"create task at the VMID", func(c *retryRootCase) {
+			c.client.active["n1"] = []string{unsubmittedRootUPID("n1", "qmcreate", fmt.Sprint(c.vmid()))}
+		}, "qmcreate"},
+		{"task list unreadable", func(c *retryRootCase) { c.client.taskErr = errors.New("backend-secret") }, ""},
+		{"LXC list unreadable", func(c *retryRootCase) { c.client.lxcErr = errors.New("backend-secret") }, ""},
+		{"QEMU list unreadable", func(c *retryRootCase) {
+			c.client.state.guestErr = errors.New("backend-secret")
+		}, ""},
+		{"HA read failed", func(c *retryRootCase) { c.client.haErr = errors.New("backend-secret") }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			one := 1
+			c := retryRootFixture(t, &one, &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"})
+			tc.setup(c)
+			want := []string{"storage-journal cleanup"}
+			if tc.want != "" {
+				want = append(want, tc.want)
+			}
+			text := c.refuse(t, want...)
+			if strings.Contains(text, "backend-secret") {
+				t.Fatalf("refusal leaked backend text: %s", text)
+			}
+		})
+	}
+}
+
+func TestManagedVMResumeNeverSettlesStepWithUPID(t *testing.T) {
+	one := 1
+	c := retryRootFixture(t, &one, &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"})
+	h, err := c.journal.Acquire(t.Context(), c.failed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := h.Record()
+	record.Steps[0].UPID = fmt.Sprintf("UPID:n1:00001234:00005678:65000000:qmcreate:%d:root@pam:", c.vmid())
+	if err := h.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := diagnosticFiles(t, c.directory)
+	if _, err := createVM(t.Context(), c.deps, c.args); err == nil {
+		t.Fatal("a retry settled a root step that carries a UPID")
+	}
+	if !reflect.DeepEqual(before, diagnosticFiles(t, c.directory)) || c.client.creates != 0 ||
+		c.client.rootCalls != 1 || c.client.haReads != 0 || len(c.client.taskReads) != 0 {
+		t.Fatal("a retry acted on a root step that carries a UPID")
+	}
+}
+
+func TestManagedVMResumeRootRefusalBudgetExhausted(t *testing.T) {
+	c := retryRootFixture(t, nil, &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"})
+	_, err := createVM(t.Context(), c.deps, c.args)
+	if err == nil {
+		t.Fatal("a retry with no attempt budget planned a new attempt")
+	}
+	var cloud *cpierrors.Error
+	if !errors.As(err, &cloud) || cloud.Type() != cpierrors.TypeCloud || cloud.OkToRetry() ||
+		!cpierrors.IsDefinite(err) {
+		t.Fatalf("refusal is not a definite cloud error: %T %v", err, err)
+	}
+	for _, part := range []string{"storage-journal finalize-cleanup", "--allocation-id " + c.failed.ID,
+		"--decision-id"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("refusal %q does not name %q", err, part)
+		}
+	}
+	record := c.record(t)
+	if len(record.Attempts) != 1 || record.Attempts[0].Completion == nil ||
+		!record.Attempts[0].Completion.NoSubmissionVerified || record.State != aj.ReconciliationRequired {
+		t.Fatalf("the refused attempt was not closed: %+v", record.Attempts)
+	}
+	if c.client.creates != 0 || c.client.rootCalls != 1 {
+		t.Fatalf("creates=%d roots=%d", c.client.creates, c.client.rootCalls)
+	}
+	before := diagnosticFiles(t, c.directory)
+	_, again := createVM(t.Context(), c.deps, c.args)
+	if again == nil || !strings.Contains(again.Error(), "storage-journal finalize-cleanup") ||
+		!cpierrors.IsDefinite(again) {
+		t.Fatalf("a closed attempt with no budget did not point at finalize-cleanup: %v", again)
+	}
+	if !reflect.DeepEqual(before, diagnosticFiles(t, c.directory)) || c.client.rootCalls != 1 {
+		t.Fatal("a retry after the closed attempt changed the journal or sent a root call")
+	}
+}

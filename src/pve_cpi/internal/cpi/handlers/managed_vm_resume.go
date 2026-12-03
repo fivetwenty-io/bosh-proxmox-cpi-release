@@ -175,10 +175,16 @@ func resumeManagedVM(ctx context.Context, deps Deps, parsed *createVMParsedArgs,
 		return nil, err
 	}
 	if managedVMAttemptClosed(record) {
+		if cleanupClosedUnsubmittedRoot(record) && managedVMAttemptBudgetSpent(plan, record) {
+			return nil, unsubmittedRootFinalizeRefusal(record)
+		}
 		if continuation == nil {
 			return nil, cpierrors.Cloud("closed VM attempt requires frozen-plan retry executor")
 		}
 		return continuation(ctx, deps, parsed, selection, journal, handle, plan, nil)
+	}
+	if step, ok := managedVMUnsubmittedRootStep(record); ok {
+		return settleRefusedRootOnResume(ctx, deps, parsed, selection, journal, handle, plan, step, continuation)
 	}
 	var observed *managedVMObservation
 	if len(record.Steps) == 0 {
@@ -228,6 +234,115 @@ func resumeManagedVM(ctx context.Context, deps Deps, parsed *createVMParsedArgs,
 		return nil, cpierrors.Cloud("allocation %s requires a frozen-plan executor to continue", record.ID)
 	}
 	return continuation(ctx, deps, parsed, selection, journal, handle, plan, observed)
+}
+
+// managedVMUnsubmittedRootStep returns the step of record's open attempt that
+// cleanupUnsubmittedRoot admits, which is the lone root clone or import that
+// PVE never answered with a task.
+func managedVMUnsubmittedRootStep(record aj.Record) (aj.Step, bool) {
+	for _, step := range record.Steps {
+		if step.Attempt == record.ActiveAttempt() && cleanupUnsubmittedRoot(step, record) {
+			return step, true
+		}
+	}
+	return aj.Step{}, false
+}
+
+// managedVMAttemptBudgetSpent reports whether the frozen plan allows no
+// attempt after the record's last one, the same test beginManagedVMRetry
+// makes.
+func managedVMAttemptBudgetSpent(plan *StorageAllocationPlan, record aj.Record) bool {
+	return plan == nil || plan.VMExecution == nil || plan.VMExecution.MaxAttempts <= record.ActiveAttempt()+1
+}
+
+// settleRefusedRootOnResume handles a retry of a generation whose open
+// attempt holds only a root clone or import that PVE never answered with a
+// task. It settles that attempt only when the record holds evidence that PVE
+// refused the request before it started a task, or that the request never
+// left the CPI, and a fresh read proves the request left nothing behind. The
+// read covers the full storage audit, every node's active tasks for one that
+// could be the request, guests and volumes at the VMID on every node, and the
+// HA resource. It then closes the attempt with no submission verified and
+// hands the record to the continuation, which plans a new attempt on a VMID
+// the closed attempt no longer competes for. Every other case refuses with
+// the record unchanged and points at operator cleanup.
+func settleRefusedRootOnResume(
+	ctx context.Context,
+	deps Deps,
+	parsed *createVMParsedArgs,
+	selection *StoragePlacementSelection,
+	journal *aj.Journal,
+	handle *aj.Handle,
+	plan *StorageAllocationPlan,
+	step aj.Step,
+	continuation managedVMContinuation,
+) (any, error) {
+	record := handle.Record()
+	if _, settles := rootSubmissionSettles(record, step.ID); !settles || record.State != aj.ReconciliationRequired {
+		return nil, unsubmittedRootRetryRefusal(record, step,
+			"holds no evidence that PVE refused the request before starting a task or that it was never sent", nil)
+	}
+	nodes, err := clusterNodeNames(ctx, deps)
+	if err != nil {
+		return nil, unsubmittedRootRetryRefusal(record, step, "could not list the cluster nodes", err)
+	}
+	audit, err := AuditStorageAllocations(ctx, deps, journal, nodes)
+	if err != nil {
+		return nil, unsubmittedRootRetryRefusal(record, step, "could not audit the cluster's storage", err)
+	}
+	if err := storageAuditGateError(ctx, deps, "VM root retry", audit, storageAuditGateAll); err != nil {
+		return nil, unsubmittedRootRetryRefusal(record, step, "could not pass the storage audit", err)
+	}
+	proof, err := observeUnsubmittedRootAbsence(ctx, deps, record, step, nodes, audit, unsubmittedRootOwnTasks)
+	if err != nil {
+		return nil, unsubmittedRootRetryRefusal(record, step, "failed its absence proof", err)
+	}
+	closed, err := closeUnsubmittedRootAttempt(handle, record, proof)
+	if err != nil {
+		return nil, unsubmittedRootRetryRefusal(record, step, "could not be closed", err)
+	}
+	if managedVMAttemptBudgetSpent(plan, closed) {
+		return nil, unsubmittedRootFinalizeRefusal(closed)
+	}
+	if continuation == nil {
+		return nil, cpierrors.Cloud("closed VM attempt requires frozen-plan retry executor")
+	}
+	return continuation(ctx, deps, parsed, selection, journal, handle, plan, nil)
+}
+
+// unsubmittedRootRetryRefusal is the definite refusal of a retry that cannot
+// settle the root step itself. It names the step and the operator cleanup
+// that can settle it, and it describes cause without backend text. A refusal
+// or an audit gate failure already carries operator text, and any other
+// cause is described by its class.
+func unsubmittedRootRetryRefusal(record aj.Record, step aj.Step, reason string, cause error) error {
+	var refusal *storageRefusalError
+	var gate *storageAuditGateFailure
+	switch {
+	case cause == nil:
+	case errors.As(cause, &refusal):
+		reason += ": " + refusal.reason
+	case errors.As(cause, &gate):
+		reason += ": " + cause.Error()
+	default:
+		reason += ": " + pve.DescribeAuditError(cause)
+	}
+	return cpierrors.Definite(cpierrors.Cloud(
+		"allocation %s cannot retry: root step %s (%s) of VM %d %s; nothing was changed. Once the request "+
+			"can no longer start, settle it with cpi storage-journal cleanup --allocation-id %s "+
+			"--decision-id <id> --previous-writer-fenced --remote-tasks-settled --authority-id <id>, then retry",
+		record.ID, step.ID, step.Kind, step.Target.VMID, reason, record.ID))
+}
+
+// unsubmittedRootFinalizeRefusal is the definite refusal of a retry whose
+// unsubmitted root attempt is closed and whose frozen plan allows no further
+// attempt. The record keeps its charges until an operator finalizes it.
+func unsubmittedRootFinalizeRefusal(record aj.Record) error {
+	return cpierrors.Definite(cpierrors.Cloud(
+		"allocation %s closed its unsubmitted root attempt with no submission verified, and its frozen plan "+
+			"allows no further attempt; release it with cpi storage-journal finalize-cleanup "+
+			"--allocation-id %s --decision-id <id>, then retry",
+		record.ID, record.ID))
 }
 
 // resumeExistingManagedVM runs before current policy resolution. Removing sets

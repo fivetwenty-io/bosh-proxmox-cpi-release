@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 
 	aj "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/pve"
@@ -116,6 +117,43 @@ func rootSubmissionVerification(record aj.Record, call ManagedAllocationMutation
 // status of 400 to 499 or exactly 500. Any other root submission evidence for
 // the step withdraws the refusal.
 func rootSubmissionRefusal(record aj.Record, stepID string) (rootSubmissionEvidence, bool) {
+	return rootSubmissionQualifying(record, stepID, false)
+}
+
+// rootSubmissionSettles is rootSubmissionRefusal that also accepts outcome
+// not_sent with no status, because the client returned that outcome before the
+// request left the CPI, and that accepts a 500 only when its message is a
+// known pre-fork refusal. It returns the latest qualifying evidence, and true
+// only when every root submission verification for the step qualifies. This
+// is the evidence that lets a same-agent retry or an operator cleanup settle
+// the step without waiting out the quiet period.
+func rootSubmissionSettles(record aj.Record, stepID string) (rootSubmissionEvidence, bool) {
+	return rootSubmissionQualifying(record, stepID, true)
+}
+
+// rootSubmissionPreForkMessages are the texts qemu-server dies with before it
+// forks the clone or create worker, which pveproxy returns as a 500.
+var rootSubmissionPreForkMessages = []string{
+	"VM is locked",
+	"unable to find configuration file",
+	"config file already exists",
+}
+
+// rootSubmissionPreForkRefusal reports whether message, as recorded, holds one
+// of rootSubmissionPreForkMessages. The match is case-sensitive.
+func rootSubmissionPreForkRefusal(message string) bool {
+	for _, known := range rootSubmissionPreForkMessages {
+		if strings.Contains(message, known) {
+			return true
+		}
+	}
+	return false
+}
+
+// rootSubmissionQualifying holds the rule both accessors share. settling
+// admits outcome not_sent with no status beside answered_refusal, and admits a
+// 500 only with a known pre-fork message.
+func rootSubmissionQualifying(record aj.Record, stepID string, settling bool) (rootSubmissionEvidence, bool) {
 	step, found := recordStep(record, stepID)
 	if !found || !rootSubmissionStepOpen(step) {
 		return rootSubmissionEvidence{}, false
@@ -132,8 +170,18 @@ func rootSubmissionRefusal(record aj.Record, stepID string) (rootSubmissionEvide
 		}
 		informational := v.Complete && !v.OwnershipVerified && !v.VMAbsenceVerified && !v.AbsenceVerified &&
 			!v.ArtifactDispositionVerified
+		refused := evidence.Outcome == rootSubmissionRefused && rootSubmissionRefusalStatus(evidence.HTTPStatus)
+		if refused && settling && evidence.HTTPStatus == 500 {
+			// A reverse proxy or load balancer in front of pveproxy can answer
+			// 500 on its own, before PVE sees the request or after pveproxy
+			// forwarded it, and a clone could then start after we settle. So
+			// settling trusts a 500 only when its message is one of PVE's own
+			// refusals raised before the task forks.
+			refused = rootSubmissionPreForkRefusal(evidence.Message)
+		}
+		notSent := settling && evidence.Outcome == rootSubmissionNotSent && evidence.HTTPStatus == 0
 		if !informational || evidence.AllocationID != record.ID || "vm."+evidence.Call != step.Kind ||
-			evidence.Outcome != rootSubmissionRefused || !rootSubmissionRefusalStatus(evidence.HTTPStatus) {
+			!refused && !notSent {
 			return rootSubmissionEvidence{}, false
 		}
 		refusal, matched = evidence, true

@@ -2,11 +2,15 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"time"
 
 	aj "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/pve"
+	sdknodes "github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/api/nodes"
 )
 
 // unsubmittedRootQuietPeriod is how long after a record's last write cleanup
@@ -22,13 +26,29 @@ const unsubmittedRootOperation = "unsubmitted root absence"
 // ruled out before it runs.
 type unsubmittedRootTaskScope int
 
-// unsubmittedRootAllTasks is operator cleanup, whose admission required every
-// node's active task list to be empty, so the proof reads no task list itself.
-const unsubmittedRootAllTasks unsubmittedRootTaskScope = iota
+const (
+	// unsubmittedRootAllTasks is operator cleanup, whose admission required
+	// every node's active task list to be empty, so the proof reads no task
+	// list itself.
+	unsubmittedRootAllTasks unsubmittedRootTaskScope = iota
+	// unsubmittedRootOwnTasks is a same-agent retry, which cannot wait for an
+	// idle cluster. The proof reads every node's active task list itself and
+	// refuses only on a task that could be the root request, and it runs only
+	// when the record holds evidence that the request was refused or never
+	// sent.
+	unsubmittedRootOwnTasks
+)
+
+// unsubmittedRootTaskLimit bounds each active task read. A read that returns
+// this many rows may have dropped some, so it refuses.
+const unsubmittedRootTaskLimit = 500
 
 func (s unsubmittedRootTaskScope) String() string {
-	if s == unsubmittedRootAllTasks {
+	switch s {
+	case unsubmittedRootAllTasks:
 		return "every_node_active_tasks_empty"
+	case unsubmittedRootOwnTasks:
+		return "root_request_tasks_absent"
 	}
 	return "unsupported"
 }
@@ -129,11 +149,61 @@ func unsubmittedRootStep(step aj.Step, record aj.Record, attempt int) bool {
 
 // unsubmittedRootQuietUntil returns when record leaves its quiet period and
 // whether now is still inside it. It is the one place that decides the quiet
-// period, so an exemption for a refusal PVE answered at failure time belongs
-// here.
+// period. A record whose root step holds evidence that PVE answered the
+// request with a refusal, or that the request never left the CPI, has no
+// quiet period, because no request of that attempt can still be in flight.
 func unsubmittedRootQuietUntil(record aj.Record, now time.Time) (time.Time, bool) {
 	until := record.UpdatedAt.Add(unsubmittedRootQuietPeriod)
+	if _, settles := unsubmittedRootSettlingEvidence(record); settles {
+		return until, false
+	}
 	return until, now.Before(until)
+}
+
+// unsubmittedRootSettlingEvidence returns the evidence recorded for the lone
+// step of record's last attempt, and true only when rootSubmissionSettles
+// accepts it.
+func unsubmittedRootSettlingEvidence(record aj.Record) (rootSubmissionEvidence, bool) {
+	last := record.ActiveAttempt()
+	stepID := ""
+	for index := range record.Steps {
+		if record.Steps[index].Attempt != last {
+			continue
+		}
+		if stepID != "" {
+			return rootSubmissionEvidence{}, false
+		}
+		stepID = record.Steps[index].ID
+	}
+	if stepID == "" {
+		return rootSubmissionEvidence{}, false
+	}
+	return rootSubmissionSettles(record, stepID)
+}
+
+// unsubmittedRootForeignEvidence reports whether record holds root submission
+// evidence that names another allocation, or that names step but another call
+// or claims a verified outcome. Such evidence was not written by this record's
+// own failure, so neither cleanup nor a retry settles the record.
+func unsubmittedRootForeignEvidence(record aj.Record, step aj.Step) bool {
+	for _, v := range record.Verifications {
+		var evidence rootSubmissionEvidence
+		if json.Unmarshal([]byte(v.EvidenceJSON), &evidence) != nil || evidence.Operation != rootSubmissionOperation {
+			continue
+		}
+		if evidence.AllocationID != record.ID {
+			return true
+		}
+		if evidence.Step != step.ID {
+			continue
+		}
+		informational := v.Complete && !v.OwnershipVerified && !v.VMAbsenceVerified && !v.AbsenceVerified &&
+			!v.ArtifactDispositionVerified
+		if !informational || "vm."+evidence.Call != step.Kind {
+			return true
+		}
+	}
+	return false
 }
 
 // observeUnsubmittedRootAbsence proves that the root request of step never
@@ -142,7 +212,10 @@ func unsubmittedRootQuietUntil(record aj.Record, now time.Time) (time.Time, bool
 // must be past its quiet period, no guest may hold the VMID on any node, no
 // storage the record could have written may hold a volume of the VMID, and
 // no HA resource may name the VM. scope says which tasks the caller already
-// ruled out, and only unsubmittedRootAllTasks is supported.
+// ruled out. Under unsubmittedRootOwnTasks the record must hold settling root
+// submission evidence, and the proof reads every node's active tasks for one
+// that could be the root request before it looks for guests and volumes, so a
+// request that finishes between the reads leaves a guest the scan finds.
 func observeUnsubmittedRootAbsence(
 	ctx context.Context,
 	deps Deps,
@@ -152,10 +225,20 @@ func observeUnsubmittedRootAbsence(
 	audit StorageAllocationAudit,
 	scope unsubmittedRootTaskScope,
 ) (aj.Verification, error) {
-	if scope != unsubmittedRootAllTasks {
+	if scope != unsubmittedRootAllTasks && scope != unsubmittedRootOwnTasks {
 		return aj.Verification{}, storageRefusal("unsubmitted root cleanup task scope is unsupported")
 	}
 	vmid := step.Target.VMID
+	if unsubmittedRootForeignEvidence(record, step) {
+		return aj.Verification{}, storageRefusalf(
+			"root submission evidence for step %s of VM %d names another allocation or call", step.ID, vmid)
+	}
+	submission, settles := rootSubmissionSettles(record, step.ID)
+	if scope == unsubmittedRootOwnTasks && !settles {
+		return aj.Verification{}, storageRefusalf(
+			"unsubmitted root step %s of VM %d holds no evidence that PVE refused it or that it was never sent",
+			step.ID, vmid)
+	}
 	for _, evidence := range audit.Evidence {
 		if evidence.AllocationID == record.ID {
 			return aj.Verification{}, storageRefusalf(
@@ -168,6 +251,11 @@ func observeUnsubmittedRootAbsence(
 		return aj.Verification{}, storageRefusalf(
 			"unsubmitted root step %s of VM %d is inside its quiet period; rerun cleanup at or after %s",
 			step.ID, vmid, until.UTC().Format(time.RFC3339))
+	}
+	if scope == unsubmittedRootOwnTasks {
+		if err := observeRootRequestTasks(ctx, deps, record, step, nodes); err != nil {
+			return aj.Verification{}, err
+		}
 	}
 	if _, err := observePlannedVMAbsence(ctx, deps, record, nodes, vmid); err != nil {
 		var refusal *storageRefusalError
@@ -186,7 +274,7 @@ func observeUnsubmittedRootAbsence(
 		return aj.Verification{}, storageRefusalf(
 			"unsubmitted root step %s could not read HA resource %s: %s", step.ID, sid, pve.DescribeAuditError(err))
 	}
-	id, payload, err := aj.VerificationEvidence(map[string]any{
+	facts := map[string]any{
 		allocationEvidenceOperationField: unsubmittedRootOperation,
 		"allocation_id":                  record.ID,
 		"step":                           step.ID,
@@ -198,7 +286,13 @@ func observeUnsubmittedRootAbsence(
 		"record_updated_at":              record.UpdatedAt,
 		"quiet_until":                    until,
 		"observed_at":                    now,
-	})
+		"quiet_period_waived":            settles,
+	}
+	if settles {
+		facts["root_submission"] = string(submission.Outcome)
+		facts["root_submission_status"] = submission.HTTPStatus
+	}
+	id, payload, err := aj.VerificationEvidence(facts)
 	if err != nil {
 		return aj.Verification{}, err
 	}
@@ -210,6 +304,101 @@ func observeUnsubmittedRootAbsence(
 		VMAbsenceVerified:           true,
 		ArtifactDispositionVerified: true,
 	}, nil
+}
+
+// observeRootRequestTasks reads the active task list of every node and refuses
+// on a task that could be the root request of step. That is any task whose ID
+// is the step's VMID, which covers qmcreate, and for a clone any qmclone task
+// whose ID is the template VMID, because PVE files a clone under its source.
+// The reads ask PVE to filter, and every row is checked again here in case the
+// filter was not applied. An unreadable list, an undecodable row, or a list
+// that fills its limit refuses.
+func observeRootRequestTasks(ctx context.Context, deps Deps, record aj.Record, step aj.Step, nodes []string) error {
+	type taskRead struct {
+		vmid int
+		kind string
+	}
+	reads := []taskRead{{vmid: step.Target.VMID}}
+	if step.Kind == managedVMStepClone {
+		plan, err := activeStorageAllocationPlan(record)
+		if err != nil {
+			return err
+		}
+		target, ok := managedVMRoleTarget(plan, storageRoleRoot)
+		if !ok || target.Source == nil || target.Source.TemplateVMID <= 0 {
+			return storageRefusalf("unsubmitted root step %s names no clone template to check for tasks", step.ID)
+		}
+		reads = append(reads, taskRead{vmid: target.Source.TemplateVMID, kind: "qmclone"})
+	}
+	if len(nodes) == 0 {
+		return storageRefusalf("unsubmitted root step %s has no cluster nodes to check for tasks", step.ID)
+	}
+	for _, node := range nodes {
+		for _, read := range reads {
+			if err := observeNodeRootTasks(ctx, deps, step, node, read.vmid, read.kind); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// observeNodeRootTasks reads node's active tasks for vmid, of type kind when
+// kind is set, and refuses on any that match.
+func observeNodeRootTasks(ctx context.Context, deps Deps, step aj.Step, node string, vmid int, kind string) error {
+	source, limit, id := "active", int64(unsubmittedRootTaskLimit), int64(vmid)
+	params := &sdknodes.ListTasksParams{Source: &source, Vmid: &id, Limit: &limit}
+	if kind != "" {
+		params.Typefilter = &kind
+	}
+	resp, err := deps.PVE.Nodes().ListTasks(ctx, node, params)
+	if err != nil {
+		return storageRefusalf("unsubmitted root step %s could not read the active task list on node %q: %s",
+			step.ID, node, pve.DescribeAuditError(pve.WrapError(err)))
+	}
+	if resp == nil {
+		return storageRefusalf("unsubmitted root step %s read no active task list on node %q", step.ID, node)
+	}
+	if len(*resp) >= unsubmittedRootTaskLimit {
+		return storageRefusalf("unsubmitted root step %s found %d or more active tasks on node %q",
+			step.ID, unsubmittedRootTaskLimit, node)
+	}
+	want := strconv.Itoa(vmid)
+	for index, raw := range *resp {
+		var task struct {
+			UPID string `json:"upid"`
+			Type string `json:"type"`
+			ID   any    `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &task); err != nil {
+			return storageRefusalf("unsubmitted root step %s could not decode active task %d on node %q",
+				step.ID, index, node)
+		}
+		taskID := ""
+		switch value := task.ID.(type) {
+		case string:
+			taskID = value
+		case float64:
+			taskID = strconv.FormatFloat(value, 'f', -1, 64)
+		case nil:
+		default:
+			return storageRefusalf("unsubmitted root step %s could not decode active task %d on node %q",
+				step.ID, index, node)
+		}
+		if taskID != want || kind != "" && task.Type != kind {
+			continue
+		}
+		return storageRefusalf("unsubmitted root step %s of VM %d found active %s task %s for %s on node %q",
+			step.ID, step.Target.VMID, task.Type, task.UPID, describeRootTaskSubject(kind, want), node)
+	}
+	return nil
+}
+
+func describeRootTaskSubject(kind, id string) string {
+	if kind == "qmclone" {
+		return fmt.Sprintf("template %s", id)
+	}
+	return fmt.Sprintf("VMID %s", id)
 }
 
 // unsubmittedRootTaskRefusal names the reason the task observation for an
