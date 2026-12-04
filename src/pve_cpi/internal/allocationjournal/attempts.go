@@ -188,6 +188,23 @@ func attemptsOrInitial(r Record) []Attempt {
 // allocation identity/index, all plans, and acquired resource history. A crash
 // after this write still requires a fresh external audit before BeginAttempt.
 func (h *Handle) CompleteAttempt(v AttemptVerification) error {
+	return h.completeAttempt(v, false)
+}
+
+// CompleteUnsubmittedAttempt closes the active attempt as CompleteAttempt does,
+// with proof that PVE never received any of its steps, and in the same write
+// releases every charge those steps hold. Nothing of such an attempt exists on
+// storage, so its steps must stop claiming capacity that a later attempt of the
+// same record, or a sibling allocation, would otherwise be charged for twice.
+// The attempt's frozen plan still records what it planned to charge.
+func (h *Handle) CompleteUnsubmittedAttempt(v AttemptVerification) error {
+	if !v.NoSubmissionVerified {
+		return fmt.Errorf("%w: releasing an attempt's charges requires a no-submission proof", ErrConflict)
+	}
+	return h.completeAttempt(v, true)
+}
+
+func (h *Handle) completeAttempt(v AttemptVerification, release bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := cloneRecord(h.record)
@@ -204,6 +221,9 @@ func (h *Handle) CompleteAttempt(v AttemptVerification) error {
 		if old.EvidenceID == v.EvidenceID {
 			return fmt.Errorf("%w: a fresh audit evidence ID is required", ErrReconciliationRequired)
 		}
+	}
+	if release {
+		releaseAttemptCharges(r.Steps, r.ActiveAttempt())
 	}
 	r.Attempts = attemptsOrInitial(r)
 	r.Attempts[len(r.Attempts)-1].Completion = &v
@@ -251,7 +271,10 @@ func validateAttemptTransition(old, next Record) error {
 	if err := retryEligible(old); err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(old.Steps, next.Steps) || len(next.Verifications) != len(old.Verifications)+1 {
+	if !reflect.DeepEqual(old.Steps, next.Steps) && !releasesUnsubmittedAttempt(old, next) {
+		return ErrConflict
+	}
+	if len(next.Verifications) != len(old.Verifications)+1 {
 		return ErrConflict
 	}
 	before := attemptsOrInitial(old)
@@ -278,4 +301,35 @@ func validateAttemptTransition(old, next Record) error {
 		return ErrConflict
 	}
 	return validateAttempts(next)
+}
+
+// releaseAttemptCharges zeroes every charge of the steps of attempt, keeping
+// each charge's backing and domain so the record still names where the
+// attempt would have written.
+func releaseAttemptCharges(steps []Step, attempt int) {
+	for i := range steps {
+		if steps[i].Attempt != attempt {
+			continue
+		}
+		for k := range steps[i].Charges {
+			c := &steps[i].Charges[k]
+			c.PlannedBytes, c.AcquiredBytes, c.OutstandingBytes = 0, 0, 0
+		}
+	}
+}
+
+// releasesUnsubmittedAttempt reports whether next closes old's open attempt
+// with a no-submission proof and changes old's steps only by releasing that
+// attempt's charges, which is the write CompleteUnsubmittedAttempt makes.
+func releasesUnsubmittedAttempt(old, next Record) bool {
+	if attemptClosed(old) || len(next.Attempts) != len(attemptsOrInitial(old)) || len(next.Attempts) == 0 {
+		return false
+	}
+	proof := next.Attempts[len(next.Attempts)-1].Completion
+	if proof == nil || !proof.NoSubmissionVerified {
+		return false
+	}
+	released := cloneRecord(old)
+	releaseAttemptCharges(released.Steps, old.ActiveAttempt())
+	return reflect.DeepEqual(released.Steps, next.Steps)
 }

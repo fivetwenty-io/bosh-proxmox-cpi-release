@@ -751,6 +751,9 @@ func (h *Handle) saveLocked(next Record, kind saveKind) error {
 		old = cloneRecord(old)
 		old.Attempts = cloneAttempts(next.Attempts)
 		old.State = next.State
+		// validateAttemptTransition admits no step change other than the
+		// charge release that closes an unsubmitted attempt.
+		old.Steps = cloneRecord(next).Steps
 	case saveReplicationTransition:
 		if err := validateReplicationTransition(old, next); err != nil {
 			return err

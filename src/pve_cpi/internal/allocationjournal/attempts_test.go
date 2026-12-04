@@ -494,3 +494,97 @@ func TestAttemptReadyIgnoresClosedUnsubmittedHistory(t *testing.T) {
 		t.Fatal("historical step was rewritten")
 	}
 }
+
+func TestAttemptCompleteUnsubmittedReleasesClosedCharges(t *testing.T) {
+	j, _ := fixture(t)
+	h := retryVM(t, j)
+	defer closeHandle(t, h)
+	r := h.Record()
+	r.Steps = []Step{step()}
+	save(t, h, r)
+	v := retryProof("unsubmitted-root")
+	v.OutcomesKnown = true
+	if err := h.CompleteUnsubmittedAttempt(v); !errors.Is(err, ErrConflict) {
+		t.Fatalf("closed without a no-submission proof: %v", err)
+	}
+	if got := h.Record().Steps[0].Charges[0]; got.PlannedBytes != 100 || got.OutstandingBytes != 100 {
+		t.Fatalf("refused close changed charges: %+v", got)
+	}
+	v.NoSubmissionVerified = true
+	if err := h.CompleteUnsubmittedAttempt(v); err != nil {
+		t.Fatal(err)
+	}
+	closed := h.Record()
+	if closed.State != ReconciliationRequired || !attemptClosed(closed) || !closed.Attempts[0].Completion.NoSubmissionVerified {
+		t.Fatalf("attempt not closed: %+v", closed)
+	}
+	want := Charge{Backing: "nfs:server/export"}
+	if got := closed.Steps[0].Charges; len(got) != 1 || got[0] != want {
+		t.Fatalf("closed step keeps charges %+v", got)
+	}
+	if closed.Steps[0].State != Planned || closed.Steps[0].ID != "root" || closed.Steps[0].Target != step().Target {
+		t.Fatalf("closed step changed beyond its charges: %+v", closed.Steps[0])
+	}
+	records, err := j.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || !reflect.DeepEqual(records[0].Steps, closed.Steps) {
+		t.Fatalf("persisted steps differ: %+v", records)
+	}
+	if err := h.BeginAttempt(retryPlan(retryIntent()), retryProof("admission")); err != nil {
+		t.Fatalf("retry after a released close: %v", err)
+	}
+	if got := h.Record().Steps[0].Charges[0]; got != want {
+		t.Fatalf("retry restored released charges: %+v", got)
+	}
+}
+
+func TestAttemptCompleteKeepsChargesAndRejectsChargeEdits(t *testing.T) {
+	j, _ := fixture(t)
+	h := retryVM(t, j)
+	defer closeHandle(t, h)
+	r := h.Record()
+	r.Steps = []Step{step()}
+	save(t, h, r)
+	v := retryProof("generic-close")
+	v.NoSubmissionVerified = true
+	if err := h.CompleteAttempt(v); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Record().Steps[0].Charges[0]; got.PlannedBytes != 100 || got.OutstandingBytes != 100 {
+		t.Fatalf("generic close released charges: %+v", got)
+	}
+
+	h2 := retryVMNamed(t, j, "retry-agent-2")
+	defer closeHandle(t, h2)
+	r = h2.Record()
+	r.Steps = []Step{step()}
+	save(t, h2, r)
+	old := cloneRecord(h2.Record())
+	next := cloneRecord(old)
+	next.Attempts = attemptsOrInitial(next)
+	proof := retryProof("edited")
+	proof.NoSubmissionVerified = true
+	next.Attempts[0].Completion = &proof
+	next.Verifications = append(next.Verifications, proof.Verification)
+	next.State = ReconciliationRequired
+	next.Steps[0].Charges[0] = Charge{Backing: "nfs:server/export", PlannedBytes: 40, OutstandingBytes: 40}
+	if err := validateAttemptTransition(old, next); !errors.Is(err, ErrConflict) {
+		t.Fatalf("accepted a partial charge edit: %v", err)
+	}
+	next.Steps[0].Charges[0] = Charge{Backing: "nfs:server/export"}
+	proof.NoSubmissionVerified = false
+	if err := validateAttemptTransition(old, next); !errors.Is(err, ErrConflict) {
+		t.Fatalf("accepted a release without a no-submission proof: %v", err)
+	}
+}
+
+func retryVMNamed(t *testing.T, j *Journal, agent string) *Handle {
+	t.Helper()
+	h, err := j.AcquireVM(context.Background(), agent, retryIntent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
