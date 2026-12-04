@@ -61,4 +61,6 @@ builds:
     version: 0.9.6
   f5d47de7-8270-4311-4e16-415ab52191a1:
     version: 0.9.5
+  f707e6b1-346a-4298-7d22-86278de944d1:
+    version: 0.14.2
 format-version: "2"
