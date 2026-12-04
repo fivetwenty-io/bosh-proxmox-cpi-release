@@ -110,7 +110,7 @@ cpi storage-journal finalize-cleanup \
 
 ### What counts as settled
 
-A step is settled when it is `observed`, or when it belongs to an earlier attempt whose completion proof covers it. Every other step refuses `adopt` and `finalize-cleanup`, and the refusal names the first such step with its step name and kind, as in `step attempt-0-step-7 (lifecycle_attach_disk_Pool_CreatePool) is planned`.
+A step is settled when it is `observed`, or when it belongs to an earlier attempt whose completion proof covers it, including an attempt that `cleanup` closed with no submission verified for a root step PVE never started. Every other step refuses `adopt` and `finalize-cleanup`, and the refusal names the first such step with its step name and kind, as in `step attempt-0-step-7 (lifecycle_attach_disk_Pool_CreatePool) is planned`.
 
 A planned lock step is one exception, and the command settles it first. A lock step is one whose kind is `lifecycle_<operation>_Pool_CreatePool`, `lifecycle_<operation>_Pool_DeletePool`, `park_Pool_CreatePool`, or `park_Pool_DeletePool`. It records the create or delete of a `bosh-lock-` pool, which is an empty lock marker and never holds anything the allocation owns. The command reads the lock pool of every VM that the steps of the record's active attempt target, `bosh-lock-vm-<vmid>`, because those are the pools such a step could have meant. A VM record's planned `vm.Pool.CreatePool` or `vm.Pool.DeletePool` step is settled the same way once the VM's own work has begun, as long as the step records nothing but its node and VMID. For that step the command also reads the anti-affinity lock pool that the record's instance group names, `bosh-lock-aa-<group>`, since the step meant either that pool or the deployment's shared pool, and the allocation owns neither. The record stores its instance group only when the VM resolved a deployment pool, so a VM that took the anti-affinity lock without one has no group to read, and its step settles on the read of `bosh-lock-vm-<vmid>` alone. The read of `bosh-lock-vm-<vmid>` still happens for that record, but only to confirm that PVE answers exactly. Settlement does not touch the pool step of a VM record whose own work never began. An attested `cleanup` closes such a record when it resolved a deployment pool, and otherwise the step needs the investigation that [Delete an allocation through its retained authority](#delete-an-allocation-through-its-retained-authority) describes. This settlement works whatever state a crash left the record in, not only `reconciliation_required`. When each read answers exactly, either with the pool and whatever claim it holds or with PVE's own `pool '<id>' does not exist`, the command marks the planned lock steps observed. That writes only the journal. A claim that the failed request left behind stays in place, and the next request that wants the lock takes it over once the claim's TTL passes. When a read fails, or answers with anything else, the step stays planned and the refusal says which lock pool could not be read.
 
@@ -339,6 +339,35 @@ cpi storage-journal cleanup \
 ```
 
 The receipt records its schema version, namespace, allocation UUID, exact original step, request method and path, selected request identity fields, response status, and UPID. Creation receipts must include the full allocation marker and destination VMID. Clone receipts also identify the source endpoint, destination node, clone mode, and any required storage and format settings. Upload receipts identify the intended ISO filename and content type. The CLI rejects symlinks, nonregular files, public permissions, oversized files, and trailing JSON. These are retained operator records, not signed PVE attestations. The command records them with its decision evidence and still obtains fresh task and ownership observations from PVE.
+
+A root clone or import can also stop before PVE starts any task. A node drain or a migration makes PVE refuse the request, and the CPI then leaves a VM record in `reconciliation_required` whose only step is a planned root step with no UPID and no volumes. No receipt exists for such a step, because PVE never answered with a task. We settle it with the same command, without the recovered-task flags.
+
+```bash
+cpi storage-journal cleanup \
+  --config /path/to/cpi.json \
+  --authority-id operator-writer --previous-writer-fenced \
+  --remote-tasks-settled \
+  --allocation-id FULL-ALLOCATION-UUID \
+  --decision-id incident-1234-unstarted-root
+```
+
+The three attestations carry the same meaning as everywhere else. `--authority-id` names the operator who owns the journal write. `--previous-writer-fenced` asserts that no Director task and no CPI process is still working on this allocation. `--remote-tasks-settled` asserts that every request the stopped process sent to PVE has finished, including any whose answer was lost. We confirm both before we run the command.
+
+The CPI accepts only a record whose single step is that planned root clone or import, and whose target and charges match the frozen plan. It then checks the cluster for itself and refuses at the first check that fails.
+
+- The storage audit must pass its gate and hold no evidence for the allocation.
+
+- Every node's active task list must be readable and empty, so a running clone or a migration of the template blocks the command.
+
+- No guest on any node may hold the VMID, whether it is a QEMU guest or a container.
+
+- No volume named for the VMID may remain on any current or historical storage of any node, including shared pools, and the refusal names the volume, node, and storage it found.
+
+- No HA resource may exist for `vm:<vmid>`, and an HA read that fails for any other reason also refuses.
+
+The command refuses for 15 minutes after the record's last write, because a request that left the CPI just before the failure could still be running on PVE, and the refusal names the time to rerun. We skip that wait when the record already carries evidence that PVE refused the request before it started a task, or that the CPI never sent it. That evidence comes from a failed root creation on this release or later, and a record from an earlier release always waits. A rerun after a stop between the two writes does not wait again, as long as the closing proof came after a full quiet period.
+
+On success the command closes the attempt with no submission verified, and it then records the allocation as `cleaned`, which releases its charges. It sends no request to PVE, and it writes only the journal. This path is not a way around the receipt rule above. It applies only when no task exists at all, so a root step that carries a UPID, a record with a second step, and any other shape still needs the recovered-task form or refuses as before.
 
 Root allocation tasks may finish with an error and still leave an owned VM. Only the exact pending root task may use terminal failure as settlement evidence. The task must have stopped, and every cluster node must report an empty active-task list. Cleanup then requires either the full VM marker and exact root and auxiliary volume readbacks or complete VM and artifact absence. A marked VM whose root was never created can also be removed, but only after its configuration has no disk references and every current and historical backing is checked for files at its VMID. A failed deletion or ISO upload does not gain this exception. Durably observed steps do not require expired task logs to be fetched again.
 

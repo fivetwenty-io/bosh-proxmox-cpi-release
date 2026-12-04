@@ -465,6 +465,20 @@ pvesh get /cluster/resources --type vm | jq '.[] | select(.tags == null) | {vmid
 
 See the [Operations Runbook](operations.md) for orphan cleanup procedures. The CPI runs `cleanupVM` (stop + delete) automatically before retrying, but cleanup can itself fail and leave a leaked VMID requiring `qm destroy`.
 
+### create_vm fails at VM root creation during a node drain and the record stays in reconciliation_required
+
+**Symptom**
+
+A `create_vm` fails at the phase `VM root creation` while a Proxmox node drains or a migration runs. The task output and the CPI log now carry PVE's own error, such as `VM is locked (migrate)`, after the phase name. The allocation's record then sits in `reconciliation_required`, and a later `create_vm` retry either continues on a new VMID or refuses with a message about an unsubmitted root step.
+
+**Diagnosis**
+
+We run `storage-journal audit --summary` and look for a `record:` line of kind `vm` in `reconciliation_required` whose reason names `VM root creation`. We then read the CPI log for the failed call, where the `root_submission` field says whether PVE refused the request, the CPI never sent it, or the outcome is unknown. Only a refusal or an unsent request lets the CPI settle the record on its own. An unknown outcome, such as a timeout, always needs the operator command. We also confirm on PVE that no guest or volume holds the record's VMID.
+
+**Fix**
+
+Most of the time we do nothing, because the Director's retry of `create_vm` settles a refused root step and continues. When the retry refuses, or the Director has run out of tries, we run `storage-journal cleanup` with `--authority-id`, `--previous-writer-fenced`, and `--remote-tasks-settled`, as [Delete an allocation through its retained authority](storage-journal-operations.md#delete-an-allocation-through-its-retained-authority) describes. It settles the record once every node's active task list is empty and no guest, volume, or HA resource holds the VMID. A record from an earlier release makes the command wait for 15 minutes after the record's last write, and the refusal gives the time to rerun. After the record is cleaned, the next `create_vm` creates the VM fresh.
+
 ### VM is locked
 
 **Symptom**
