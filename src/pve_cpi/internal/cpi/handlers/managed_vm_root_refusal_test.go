@@ -391,6 +391,65 @@ func TestManagedVMRootRefusedBeforeSendRecordsNothing(t *testing.T) {
 	}
 }
 
+// requireRootEvidenceStored fails unless the journal accepted the write and
+// reads it back as valid.
+func requireRootEvidenceStored(t *testing.T, journal *aj.Journal, record aj.Record) {
+	t.Helper()
+	stored, err := journal.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := slices.IndexFunc(stored, func(r aj.Record) bool { return r.ID == record.ID })
+	if index < 0 || !reflect.DeepEqual(stored[index].Verifications, record.Verifications) ||
+		stored[index].State != aj.ReconciliationRequired {
+		t.Fatalf("stored record does not keep the evidence: %+v", stored)
+	}
+}
+
+// requireRootEvidenceKeepsReconciliation fails when the record can leave
+// reconciliation_required on the strength of evidence it already holds.
+func requireRootEvidenceKeepsReconciliation(t *testing.T, m *managedVMAllocation) {
+	t.Helper()
+	next := m.handle.Record()
+	next.State = aj.Planned
+	next.Reason = ""
+	if err := m.handle.Save(next); !errors.Is(err, aj.ErrReconciliationRequired) {
+		t.Fatalf("save out of reconciliation = %v, want ErrReconciliationRequired", err)
+	}
+}
+
+// requireRootEvidenceStripped returns record without its root submission
+// evidence, and fails when exactly one verification is not removed.
+func requireRootEvidenceStripped(t *testing.T, record aj.Record) aj.Record {
+	t.Helper()
+	bare := record
+	bare.Verifications = slices.DeleteFunc(slices.Clone(record.Verifications), func(v aj.Verification) bool {
+		return strings.Contains(v.EvidenceJSON, rootSubmissionOperation)
+	})
+	if len(bare.Verifications) != len(record.Verifications)-1 {
+		t.Fatal("test could not strip the evidence")
+	}
+	return bare
+}
+
+// requireRootEvidenceAdmitsNothing fails when any proof reader reads rec's
+// root evidence as more than information.
+func requireRootEvidenceAdmitsNothing(t *testing.T, rec aj.Record, step aj.Step) {
+	t.Helper()
+	if managedVMDisposalAdmitted(rec) {
+		t.Fatal("evidence admits a VM disposal")
+	}
+	if cleanupVMDeletionAdmittedMove(rec, step.Target.VMID, step.Target.Node) {
+		t.Fatal("evidence admits a VM move")
+	}
+	if cleanupPriorVMVolumeOwnership(rec, step, "fast:vm-101-disk-0") {
+		t.Fatal("evidence proves volume ownership")
+	}
+	if cleanupPendingVMAllocation(step, rec) || storageDecisionClosedAttemptStepSettled(rec, step) {
+		t.Fatal("evidence settles the root step")
+	}
+}
+
 // TestRootSubmissionEvidenceIsOnlyInformational records an answered refusal
 // and shows that the journal keeps it through a reload, and that it settles
 // nothing. The journal still refuses to move the record out of
@@ -407,47 +466,11 @@ func TestRootSubmissionEvidenceIsOnlyInformational(t *testing.T) {
 				t.Fatal("recorded refusal is not readable")
 			}
 
-			// The journal accepted the write and reads it back as valid.
-			stored, err := journal.List()
-			if err != nil {
-				t.Fatal(err)
-			}
-			index := slices.IndexFunc(stored, func(r aj.Record) bool { return r.ID == record.ID })
-			if index < 0 || !reflect.DeepEqual(stored[index].Verifications, record.Verifications) ||
-				stored[index].State != aj.ReconciliationRequired {
-				t.Fatalf("stored record does not keep the evidence: %+v", stored)
-			}
-
-			// The record cannot leave reconciliation_required on the strength
-			// of evidence it already holds.
-			next := m.handle.Record()
-			next.State = aj.Planned
-			next.Reason = ""
-			if err := m.handle.Save(next); !errors.Is(err, aj.ErrReconciliationRequired) {
-				t.Fatalf("save out of reconciliation = %v, want ErrReconciliationRequired", err)
-			}
-
-			// Without the evidence, every proof reader answers the same.
-			bare := record
-			bare.Verifications = slices.DeleteFunc(slices.Clone(record.Verifications), func(v aj.Verification) bool {
-				return strings.Contains(v.EvidenceJSON, rootSubmissionOperation)
-			})
-			if len(bare.Verifications) != len(record.Verifications)-1 {
-				t.Fatal("test could not strip the evidence")
-			}
+			requireRootEvidenceStored(t, journal, record)
+			requireRootEvidenceKeepsReconciliation(t, m)
+			bare := requireRootEvidenceStripped(t, record)
 			for _, rec := range []aj.Record{record, bare} {
-				if managedVMDisposalAdmitted(rec) {
-					t.Fatal("evidence admits a VM disposal")
-				}
-				if cleanupVMDeletionAdmittedMove(rec, step.Target.VMID, step.Target.Node) {
-					t.Fatal("evidence admits a VM move")
-				}
-				if cleanupPriorVMVolumeOwnership(rec, step, "fast:vm-101-disk-0") {
-					t.Fatal("evidence proves volume ownership")
-				}
-				if cleanupPendingVMAllocation(step, rec) || storageDecisionClosedAttemptStepSettled(rec, step) {
-					t.Fatal("evidence settles the root step")
-				}
+				requireRootEvidenceAdmitsNothing(t, rec, step)
 			}
 			decision := cleanupAttestedDecision(record.ID)
 			_, withProof, withErr := admitStorageCleanupSettlement(context.Background(), m.deps, record, decision, nil)

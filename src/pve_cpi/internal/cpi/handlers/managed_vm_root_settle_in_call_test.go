@@ -71,9 +71,9 @@ func (c *retryRootCase) generations(t *testing.T) []aj.Record {
 		t.Fatal(err)
 	}
 	var out []aj.Record
-	for _, record := range records {
-		if record.Kind == "vm" && record.AgentID == "entry-agent" {
-			out = append(out, record)
+	for index := range records {
+		if records[index].Kind == "vm" && records[index].AgentID == "entry-agent" {
+			out = append(out, records[index])
 		}
 	}
 	slices.SortFunc(out, func(a, b aj.Record) int { return a.CreatedAt.Compare(b.CreatedAt) })

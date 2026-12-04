@@ -108,7 +108,7 @@ func TestManagedVMCreateSkipsVMIDHeldByOpenRecord(t *testing.T) {
 // read describes, with one fallback attempt in the budget so a spent attempt
 // would show. read receives the journal directory and the create's handle.
 func heldVMIDReadCase(t *testing.T,
-	read func(directory string, h *aj.Handle) ([]int, error)) (error, *managedVMEntryClient, aj.Record) {
+	read func(directory string, h *aj.Handle) ([]int, error)) (*managedVMEntryClient, aj.Record, error) {
 	t.Helper()
 	deps, client, directory, args := heldVMIDFixture(t, 8001)
 	fallback := 1
@@ -119,7 +119,7 @@ func heldVMIDReadCase(t *testing.T,
 	if inspectErr != nil || !found {
 		t.Fatalf("own record: found=%t err=%v", found, inspectErr)
 	}
-	return err, client, record
+	return client, record, err
 }
 
 // checkHeldVMIDReadFailure checks what every failed held-VMID read leaves:
@@ -157,13 +157,19 @@ func checkHeldVMIDReadFailure(t *testing.T, err error, client *managedVMEntryCli
 // a permanent error. The read corrupts another agent's record and then runs
 // the real HeldVMIDs, so the journal's own corruption error drives the case.
 func TestManagedVMCreateFailsWhenHeldVMIDsAreCorrupt(t *testing.T) {
-	err, client, record := heldVMIDReadCase(t, func(directory string, h *aj.Handle) ([]int, error) {
+	client, record, err := heldVMIDReadCase(t, func(directory string, h *aj.Handle) ([]int, error) {
 		paths, globErr := filepath.Glob(filepath.Join(directory, "*", "allocation-*.json"))
 		if globErr != nil {
 			return nil, globErr
 		}
 		// The damage lasts only for the read, so the checks that follow can
 		// still inspect the journal.
+		var restores []func()
+		defer func() {
+			for _, restore := range restores {
+				restore()
+			}
+		}()
 		for _, path := range paths {
 			if strings.Contains(path, h.Record().ID) {
 				continue
@@ -175,11 +181,11 @@ func TestManagedVMCreateFailsWhenHeldVMIDsAreCorrupt(t *testing.T) {
 			if writeErr := os.WriteFile(path, []byte(`{"version":1,"id"`), 0o600); writeErr != nil {
 				return nil, writeErr
 			}
-			defer func() {
+			restores = append(restores, func() {
 				if restoreErr := os.WriteFile(path, original, 0o600); restoreErr != nil {
 					t.Error(restoreErr)
 				}
-			}()
+			})
 		}
 		return h.HeldVMIDs()
 	})
@@ -197,7 +203,7 @@ func TestManagedVMCreateFailsWhenHeldVMIDsAreCorrupt(t *testing.T) {
 // so the create fails with a retriable error.
 func TestManagedVMCreateRetriesWhenHeldVMIDsCannotBeRead(t *testing.T) {
 	ioErr := &fs.PathError{Op: "readdirent", Path: ".", Err: syscall.EIO}
-	err, client, record := heldVMIDReadCase(t, func(string, *aj.Handle) ([]int, error) { return nil, ioErr })
+	client, record, err := heldVMIDReadCase(t, func(string, *aj.Handle) ([]int, error) { return nil, ioErr })
 	checkHeldVMIDReadFailure(t, err, client, record)
 	if !errors.Is(err, syscall.EIO) {
 		t.Fatalf("error lost the I/O cause: %v", err)

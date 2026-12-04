@@ -844,7 +844,8 @@ func releasedRootSteps(steps []aj.Step, attempt int) []aj.Step {
 func requireRootChargesReleased(t *testing.T, record aj.Record, attempt int) {
 	t.Helper()
 	seen := false
-	for _, step := range record.Steps {
+	for index := range record.Steps {
+		step := &record.Steps[index]
 		if step.Attempt != attempt {
 			continue
 		}
