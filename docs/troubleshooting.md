@@ -469,7 +469,7 @@ See the [Operations Runbook](operations.md) for orphan cleanup procedures. The C
 
 **Symptom**
 
-A `create_vm` fails at the phase `VM root creation` while a Proxmox node drains or a migration runs. The task output and the CPI log now carry PVE's own error, such as `VM is locked (migrate)`, after the phase name. The allocation's record then sits in `reconciliation_required`, and a later `create_vm` retry either continues on a new VMID or refuses with a message about an unsubmitted root step.
+A `create_vm` fails at the phase `VM root creation` while a Proxmox node drains or a migration runs. The task output and the CPI log now carry PVE's own error, such as `VM is locked (migrate)`, after the phase name. When PVE refused the request, the failing call usually settles the record itself. The record sits in `reconciliation_required` only when the outcome is unknown or when that call could not prove that the request left nothing behind. The call then fails with an error the Director does not retry, and a `create_vm` that later resumes the record refuses with a message about an unsubmitted root step unless it can prove the same thing.
 
 **Diagnosis**
 
@@ -477,7 +477,7 @@ We run `storage-journal audit --summary` and look for a `record:` line of kind `
 
 **Fix**
 
-Most of the time we do nothing, because the Director's retry of `create_vm` settles a refused root step and continues. When the retry refuses, or the Director has run out of tries, we run `storage-journal cleanup` with `--authority-id`, `--previous-writer-fenced`, and `--remote-tasks-settled`, as [Delete an allocation through its retained authority](storage-journal-operations.md#delete-an-allocation-through-its-retained-authority) describes. It settles the record once every node's active task list is empty and no guest, volume, or HA resource holds the VMID. A record from an earlier release makes the command wait for 15 minutes after the record's last write, and the refusal gives the time to rerun. After the record is cleaned, the next `create_vm` creates the VM fresh.
+Most of the time we do nothing, because the failing `create_vm` settles a refused root step itself. When the frozen plan allows another attempt, the call continues on a new VMID. When it allows none, the call records the allocation as `cleaned` and fails with `VMCreationFailed` and `ok_to_retry` set, and the Director's retry creates the VM fresh. The Director doesn't retry a call that could not settle the record, and a later deploy creates the VM under a new agent ID, so nothing else settles that record on its own. In that case we run `storage-journal cleanup` with `--authority-id`, `--previous-writer-fenced`, and `--remote-tasks-settled`, as [Delete an allocation through its retained authority](storage-journal-operations.md#delete-an-allocation-through-its-retained-authority) describes. It settles the record once every node's active task list is empty and no guest, volume, or HA resource holds the VMID. A record from an earlier release makes the command wait for 15 minutes after the record's last write, and the refusal gives the time to rerun. After the record is cleaned, the next `create_vm` creates the VM fresh.
 
 ### VM is locked
 
