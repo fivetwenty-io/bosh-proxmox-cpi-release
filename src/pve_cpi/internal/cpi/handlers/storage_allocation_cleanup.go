@@ -27,7 +27,7 @@ func CleanupStorageAllocation(ctx context.Context, deps Deps, journal *aj.Journa
 		}
 		deps.recordStorageReconciliation(ctx, outcome)
 	}()
-	if ctx == nil || deps.Config == nil || deps.PVE == nil || journal == nil || decision.Action != "cleanup" || strings.TrimSpace(decision.DecisionID) == "" || len(decision.DecisionID) > 256 || strings.ContainsAny(decision.DecisionID, "\r\n\x00") {
+	if !cleanupInputAccepted(ctx, deps, journal, decision) {
 		return result, storageRefusal("cleanup requires journal authority and a bounded nonsecret decision reference")
 	}
 	phase = "authority_read"
@@ -100,36 +100,13 @@ func CleanupStorageAllocation(ctx context.Context, deps Deps, journal *aj.Journa
 	}
 	admission := aj.Verification{EvidenceID: id, EvidenceJSON: payload, Complete: true, OwnershipVerified: ownership.OwnershipVerified, AbsenceVerified: ownership.AbsenceVerified, ArtifactDispositionVerified: ownership.ArtifactDispositionVerified}
 	if cleanupCanFinalizeDirectly(record, settlement) {
-		for _, evidence := range report.Evidence {
-			if evidence.AllocationID == record.ID {
-				return result, storageRefusal("unsubmitted allocation has unexplained provenance")
-			}
-		}
-		if settlement != nil && settlement.UnsubmittedRoot != nil {
-			phase = "close_unsubmitted_attempt"
-			if record, err = closeUnsubmittedRootAttempt(handle, record, ownership); err != nil {
-				return result, err
-			}
-			phase = "persist_admission"
-		}
-		admission.AbsenceVerified = true
-		admission.ArtifactDispositionVerified = true
-		record.State = aj.Cleaned
-		record.Reason = ""
-		record.Verifications = append(record.Verifications, admission)
-		if err = handle.Save(record); err != nil {
-			return result, storageDecisionSourceError(err)
-		}
-		return handle.Record(), nil
+		return finalizeStorageCleanupDirectly(handle, record, report, ownership, admission, settlement, &phase)
 	}
 	// VM cleanup independently proves ownership under this same handle. Persist
 	// its operator request without claiming ownership from inventory alone.
 	// The admission retains the moves its audit accepted, so the audits that
 	// follow this save keep reading the VM as moved.
-	if record.Kind == "vm" && record.State != aj.VMDeletedRetained && record.State != aj.ReconciliationRequired {
-		record.State = aj.ReconciliationRequired
-		record.Reason = "explicit VM cleanup requested"
-	}
+	requestVMCleanup(&record)
 	if record.Kind == "vm" && record.State == aj.VMDeletedRetained {
 		admission, err = retainedCleanupDecisionAdmission(ctx, deps, record, report, decision)
 		if err != nil {
@@ -144,6 +121,59 @@ func CleanupStorageAllocation(ctx context.Context, deps Deps, journal *aj.Journa
 	phase = "resource_cleanup"
 	return executeStorageAllocationCleanup(ctx, deps, journal, handle, record)
 
+}
+
+// cleanupInputAccepted reports whether the cleanup call holds the authority
+// it needs and a bounded nonsecret decision reference.
+func cleanupInputAccepted(ctx context.Context, deps Deps, journal *aj.Journal, decision StorageAllocationDecision) bool {
+	if ctx == nil || deps.Config == nil || deps.PVE == nil || journal == nil || decision.Action != "cleanup" {
+		return false
+	}
+	return strings.TrimSpace(decision.DecisionID) != "" && len(decision.DecisionID) <= 256 &&
+		!strings.ContainsAny(decision.DecisionID, "\r\n\x00")
+}
+
+// finalizeStorageCleanupDirectly settles a record that needs no resource
+// cleanup. It refuses when the audit holds provenance of the allocation, closes
+// an unsubmitted root attempt first, and saves the record as cleaned. phase
+// is the caller's failure phase, which this updates as it advances.
+func finalizeStorageCleanupDirectly(
+	handle *aj.Handle, record aj.Record, report StorageAllocationAudit, ownership, admission aj.Verification,
+	settlement *cleanupSettlement, phase *string,
+) (aj.Record, error) {
+	var result aj.Record
+	for _, evidence := range report.Evidence {
+		if evidence.AllocationID == record.ID {
+			return result, storageRefusal("unsubmitted allocation has unexplained provenance")
+		}
+	}
+	if settlement != nil && settlement.UnsubmittedRoot != nil {
+		*phase = "close_unsubmitted_attempt"
+		var err error
+		if record, err = closeUnsubmittedRootAttempt(handle, record, ownership); err != nil {
+			return result, err
+		}
+		*phase = "persist_admission"
+	}
+	admission.AbsenceVerified = true
+	admission.ArtifactDispositionVerified = true
+	record.State = aj.Cleaned
+	record.Reason = ""
+	record.Verifications = append(record.Verifications, admission)
+	if err := handle.Save(record); err != nil {
+		return result, storageDecisionSourceError(err)
+	}
+	return handle.Record(), nil
+}
+
+// requestVMCleanup marks a VM record that is neither retained after deletion
+// nor already awaiting reconciliation as awaiting it, with the operator's
+// request as the reason.
+func requestVMCleanup(record *aj.Record) {
+	if record.Kind == "vm" && record.State != aj.VMDeletedRetained && record.State != aj.ReconciliationRequired {
+		record.State = aj.ReconciliationRequired
+		record.Reason = "explicit VM cleanup requested"
+	}
 }
 
 // storageAuditAllocationMoves returns the moves the audit accepted for

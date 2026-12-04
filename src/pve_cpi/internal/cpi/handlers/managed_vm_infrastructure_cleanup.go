@@ -295,7 +295,7 @@ func recordManagedVMHAPurgeRules(handle *aj.Handle, target aj.Target, before map
 	steps := make([]string, 0, len(names))
 	for _, name := range names {
 		old := before[name]
-		fields := map[string]any{"version": 1, "kind": "ha_rule_purge", "rule": name}
+		fields := map[string]any{"version": 1, mutationKindField: "ha_rule_purge", "rule": name}
 		for _, key := range []string{"type", "affinity", "nodes", "strict", "disable", "comment"} {
 			if value, found := old[key]; found {
 				fields[key] = value

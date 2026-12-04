@@ -41,7 +41,7 @@ func (m *managedDiskRequest) park(ctx context.Context, handle *aj.Handle, cid st
 				if !ok {
 					return "", fmt.Errorf("invalid parker creation parameters")
 				}
-				entry, err := json.Marshal(map[string]any{m.token: map[string]any{"disk_cid": cid, "allocation_id": m.id, "allocation_namespace": m.plan.Namespace, "allocation_backing": m.plan.Targets[0].BackingKey, "volid": volume, resourceTypeNode: node}})
+				entry, err := json.Marshal(map[string]any{m.token: map[string]any{"disk_cid": cid, allocationEvidenceIDField: m.id, "allocation_namespace": m.plan.Namespace, "allocation_backing": m.plan.Targets[0].BackingKey, "volid": volume, resourceTypeNode: node}})
 				if err != nil {
 					return "", err
 				}

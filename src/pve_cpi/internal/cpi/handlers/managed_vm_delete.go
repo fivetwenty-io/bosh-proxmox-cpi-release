@@ -357,7 +357,7 @@ func managedVMPurgeHAResource(ctx context.Context, deps Deps, handle *aj.Handle,
 	if resource == nil || resource.Sid != sid {
 		return storageRefusal("HA resource identity is unreadable or differs from the recorded VM")
 	}
-	parameters, err := aj.MutationParameters(map[string]any{"version": 1, "kind": "ha_resource_purge", "resources": sid})
+	parameters, err := aj.MutationParameters(map[string]any{"version": 1, mutationKindField: "ha_resource_purge", "resources": sid})
 	if err != nil {
 		return err
 	}

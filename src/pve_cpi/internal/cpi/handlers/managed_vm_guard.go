@@ -173,7 +173,7 @@ func (m *managedVMAllocation) beforeMutation(ctx context.Context, call ManagedAl
 		}
 	}
 	if method == managedVMCallCreateVolume {
-		parameters, err = aj.MutationParameters(map[string]any{"version": 1, "kind": "ephemeral_birth", "absence_verified": true})
+		parameters, err = aj.MutationParameters(map[string]any{"version": 1, mutationKindField: "ephemeral_birth", "absence_verified": true})
 		if err != nil {
 			return "", err
 		}

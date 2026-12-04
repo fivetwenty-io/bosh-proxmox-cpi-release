@@ -103,7 +103,7 @@ func (m *managedDiskRequest) retryRejected(ctx context.Context, handle *aj.Handl
 			return fmt.Errorf("failed allocation has retained resources")
 		}
 	}
-	verification, err := storageAllocationVerification(report, map[string]any{"operation": "Storage.CreateVolume", "outcome": "request_validation_rejected_before_execution", "http_code": 400, "validation_fields": rejected.fields, "allocation_id": m.id, "expected_volume": rejected.volume, "exact_volume_absence": true})
+	verification, err := storageAllocationVerification(report, map[string]any{"operation": "Storage.CreateVolume", "outcome": "request_validation_rejected_before_execution", "http_code": 400, "validation_fields": rejected.fields, allocationEvidenceIDField: m.id, "expected_volume": rejected.volume, "exact_volume_absence": true})
 	if err != nil {
 		return err
 	}

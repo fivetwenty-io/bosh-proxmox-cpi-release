@@ -62,43 +62,8 @@ func admitStorageCleanupSettlement(ctx context.Context, deps Deps, record aj.Rec
 		if step.UPID != "" {
 			upids = append(upids, step.UPID)
 		}
-		if cleanupPendingDiskDelete(*step, record) || cleanupSubmittedVMISODelete(*step, record) || cleanupPendingVMEphemeralDelete(*step, record) {
-			if proof.CompletedDeletion != nil {
-				return ctx, nil, storageRefusal("cleanup requires a unique completed deletion")
-			}
-			target := step.Target
-			proof.CompletedDeletion = &target
-		} else if target, ok := cleanupSubmittedISOUpload(*step, record); ok {
-			if proof.CompletedUpload != nil {
-				return ctx, nil, storageRefusal("cleanup requires a unique completed ISO upload")
-			}
-			proof.CompletedUpload = &target
-		} else if pool, ok := cleanupOnlySharedPool(record); ok {
-			proof.SharedPoolOnly = pool
-		} else {
-			switch {
-			case reopened || cleanupUnsubmittedRoot(*step, record):
-				if proof.UnsubmittedRoot != nil {
-					return ctx, nil, storageRefusal("cleanup requires a unique unsubmitted root step")
-				}
-				root := *step
-				proof.UnsubmittedRoot = &root
-			case cleanupPendingHAPurge(*step, record):
-				proof.CompletedHAPurges = append(proof.CompletedHAPurges, *step)
-			case cleanupPendingVMDeletion(*step, record):
-				proof.CompletedVMDeletions = append(proof.CompletedVMDeletions, *step)
-			case cleanupPendingVMAllocation(*step, record):
-				if proof.PendingVMAllocation != nil {
-					return ctx, nil, storageRefusal("cleanup requires a unique pending VM allocation")
-				}
-				pending := *step
-				proof.PendingVMAllocation = &pending
-			case cleanupUnknownDiskAllocation(*step, record):
-				proof.UnknownDiskAllocation = true
-			case cleanupPersistentHandoffStep(*step, record):
-			case !cleanupConfigStep(*step, record):
-				return ctx, nil, storageRefusal("cleanup refuses unresolved allocation or asynchronous mutation; " + unsettledStepName(*original) + unsettledStepReason(*original, gaps))
-			}
+		if err := admitCleanupStep(proof, step, *original, record, reopened, gaps); err != nil {
+			return ctx, nil, err
 		}
 		hash, err := aj.Fingerprint(*original)
 		if err != nil {
@@ -131,6 +96,63 @@ func admitStorageCleanupSettlement(ctx context.Context, deps Deps, record aj.Rec
 		return ctx, nil, err
 	}
 	return context.WithValue(ctx, cleanupSettlementKey{}, proof), proof, nil
+}
+
+// admitCleanupStep records in proof what step contributes to the cleanup
+// settlement, and refuses the cleanup when step is a second one of a kind that
+// must be unique or is not one that cleanup can settle. original is the step as
+// the journal holds it, and reopened marks a root step whose closed attempt this
+// cleanup admits again.
+func admitCleanupStep(proof *cleanupSettlement, step *aj.Step, original aj.Step, record aj.Record, reopened bool, gaps map[string]error) error {
+	if cleanupPendingDiskDelete(*step, record) || cleanupSubmittedVMISODelete(*step, record) || cleanupPendingVMEphemeralDelete(*step, record) {
+		if proof.CompletedDeletion != nil {
+			return storageRefusal("cleanup requires a unique completed deletion")
+		}
+		target := step.Target
+		proof.CompletedDeletion = &target
+		return nil
+	}
+	if target, ok := cleanupSubmittedISOUpload(*step, record); ok {
+		if proof.CompletedUpload != nil {
+			return storageRefusal("cleanup requires a unique completed ISO upload")
+		}
+		proof.CompletedUpload = &target
+		return nil
+	}
+	if pool, ok := cleanupOnlySharedPool(record); ok {
+		proof.SharedPoolOnly = pool
+		return nil
+	}
+	return admitCleanupMutationStep(proof, step, original, record, reopened, gaps)
+}
+
+// admitCleanupMutationStep classifies a step that is not a deletion, an ISO
+// upload, or a shared pool settlement.
+func admitCleanupMutationStep(proof *cleanupSettlement, step *aj.Step, original aj.Step, record aj.Record, reopened bool, gaps map[string]error) error {
+	switch {
+	case reopened || cleanupUnsubmittedRoot(*step, record):
+		if proof.UnsubmittedRoot != nil {
+			return storageRefusal("cleanup requires a unique unsubmitted root step")
+		}
+		root := *step
+		proof.UnsubmittedRoot = &root
+	case cleanupPendingHAPurge(*step, record):
+		proof.CompletedHAPurges = append(proof.CompletedHAPurges, *step)
+	case cleanupPendingVMDeletion(*step, record):
+		proof.CompletedVMDeletions = append(proof.CompletedVMDeletions, *step)
+	case cleanupPendingVMAllocation(*step, record):
+		if proof.PendingVMAllocation != nil {
+			return storageRefusal("cleanup requires a unique pending VM allocation")
+		}
+		pending := *step
+		proof.PendingVMAllocation = &pending
+	case cleanupUnknownDiskAllocation(*step, record):
+		proof.UnknownDiskAllocation = true
+	case cleanupPersistentHandoffStep(*step, record):
+	case !cleanupConfigStep(*step, record):
+		return storageRefusal("cleanup refuses unresolved allocation or asynchronous mutation; " + unsettledStepName(original) + unsettledStepReason(original, gaps))
+	}
+	return nil
 }
 
 // cleanupMissingAttestations names the storage-journal flags that a cleanup

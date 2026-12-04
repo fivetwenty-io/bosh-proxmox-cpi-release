@@ -430,7 +430,7 @@ func (m *managedDiskRequest) executeAttempt(ctx context.Context, handle *aj.Hand
 		return nil, err
 	}
 	birthTarget := aj.Target{Node: target.Node, Storage: target.StorageID, Backing: target.BackingKey, VMID: vmid, IntendedVolume: volume}
-	parameters, err := aj.MutationParameters(map[string]any{"version": 1, "kind": "persistent_birth", "absence_verified": true})
+	parameters, err := aj.MutationParameters(map[string]any{"version": 1, mutationKindField: "persistent_birth", "absence_verified": true})
 	if err != nil {
 		return nil, err
 	}

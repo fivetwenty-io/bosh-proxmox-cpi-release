@@ -105,7 +105,7 @@ func cleanupManagedRetainedEphemeral(ctx context.Context, deps Deps, handle *aj.
 	if err != nil {
 		return err
 	}
-	evidenceID, payload, err := aj.VerificationEvidence(map[string]any{"observed_at": time.Now().UTC(), "scope": "retained_ephemeral_target_ownership", "allocation_id": handle.Record().ID, "target": target})
+	evidenceID, payload, err := aj.VerificationEvidence(map[string]any{"observed_at": time.Now().UTC(), "scope": "retained_ephemeral_target_ownership", allocationEvidenceIDField: handle.Record().ID, "target": target})
 	if err != nil {
 		return err
 	}

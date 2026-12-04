@@ -95,7 +95,7 @@ func proveManagedVMAttemptAbsent(ctx context.Context, deps Deps, journal *aj.Jou
 			return aj.Verification{}, fmt.Errorf("closed VM attempt still has remote allocation evidence")
 		}
 	}
-	proof, err := storageAllocationVerification(audit, map[string]any{"operation": "VM retry admission", "allocation_id": record.ID})
+	proof, err := storageAllocationVerification(audit, map[string]any{"operation": "VM retry admission", allocationEvidenceIDField: record.ID})
 	if err != nil {
 		return proof, err
 	}

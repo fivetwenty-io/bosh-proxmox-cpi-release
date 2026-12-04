@@ -137,7 +137,7 @@ func unsubmittedRootStep(step aj.Step, record aj.Record, attempt int) bool {
 		return false
 	}
 	if !cleanupRoleChargesMatchPlan(step, plan, storageRoleRoot) &&
-		!(unsubmittedAttemptClosed(record, attempt) && cleanupRoleChargesReleased(step, plan, storageRoleRoot)) {
+		(!unsubmittedAttemptClosed(record, attempt) || !cleanupRoleChargesReleased(step, plan, storageRoleRoot)) {
 		return false
 	}
 	if step.Kind == managedVMStepCreate {
@@ -195,7 +195,7 @@ func cleanupRoleChargesReleased(step aj.Step, plan *StorageAllocationPlan, role 
 // observed after the quiet period ended (see unsubmittedRootClosedAfterQuiet).
 func unsubmittedRootQuietUntil(record aj.Record, now time.Time) (time.Time, bool) {
 	until := record.UpdatedAt.Add(unsubmittedRootQuietPeriod)
-	if _, settles := unsubmittedRootSettlingEvidence(record); settles {
+	if unsubmittedRootSettles(record) {
 		return until, false
 	}
 	if unsubmittedRootClosedAfterQuiet(record) {
@@ -248,10 +248,9 @@ func unsubmittedRootClosedAfterQuiet(record aj.Record) bool {
 	return !facts.ObservedAt.Before(facts.QuietUntil)
 }
 
-// unsubmittedRootSettlingEvidence returns the evidence recorded for the lone
-// step of record's last attempt, and true only when rootSubmissionSettles
-// accepts it.
-func unsubmittedRootSettlingEvidence(record aj.Record) (rootSubmissionEvidence, bool) {
+// unsubmittedRootSettles reports whether the lone step of record's last
+// attempt holds evidence that rootSubmissionSettles accepts.
+func unsubmittedRootSettles(record aj.Record) bool {
 	last := record.ActiveAttempt()
 	stepID := ""
 	for index := range record.Steps {
@@ -259,14 +258,15 @@ func unsubmittedRootSettlingEvidence(record aj.Record) (rootSubmissionEvidence, 
 			continue
 		}
 		if stepID != "" {
-			return rootSubmissionEvidence{}, false
+			return false
 		}
 		stepID = record.Steps[index].ID
 	}
 	if stepID == "" {
-		return rootSubmissionEvidence{}, false
+		return false
 	}
-	return rootSubmissionSettles(record, stepID)
+	_, settles := rootSubmissionSettles(record, stepID)
+	return settles
 }
 
 // unsubmittedRootForeignEvidence reports whether record holds root submission
@@ -373,9 +373,9 @@ func observeUnsubmittedRootAbsence(
 	}
 	facts := map[string]any{
 		allocationEvidenceOperationField: unsubmittedRootOperation,
-		"allocation_id":                  record.ID,
+		allocationEvidenceIDField:        record.ID,
 		"step":                           step.ID,
-		"kind":                           step.Kind,
+		allocationEvidenceKindField:      step.Kind,
 		"vmid":                           vmid,
 		"nodes":                          nodes,
 		"task_scope":                     scope.String(),

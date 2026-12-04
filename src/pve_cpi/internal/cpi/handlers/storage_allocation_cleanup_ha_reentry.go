@@ -18,10 +18,10 @@ func cleanupPendingHAPurge(step aj.Step, record aj.Record) bool {
 	sid := haResourceSid(step.Target.VMID)
 	switch step.Kind {
 	case "vm.delete.ha":
-		return len(fields) == 3 && fields["kind"] == "ha_resource_purge" && fields["resources"] == sid
+		return len(fields) == 3 && fields[mutationKindField] == "ha_resource_purge" && fields["resources"] == sid
 	case "vm.ha.purge_rule":
 		rule, ok := fields["rule"].(string)
-		if !ok || strings.TrimSpace(rule) == "" || fields["kind"] != "ha_rule_purge" {
+		if !ok || strings.TrimSpace(rule) == "" || fields[mutationKindField] != "ha_rule_purge" {
 			return false
 		}
 		original, ok := fields["original_resources"].(string)

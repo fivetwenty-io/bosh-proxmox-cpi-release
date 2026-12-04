@@ -770,7 +770,7 @@ func directorTagFor(ref string) string {
 // persist forever alongside the current director-UUID-keyed fields.
 var provenanceOwnedJSONKeys = []string{
 	metadataKeyName, jsonKeyVersion, "os_type", "disk_format", "sha8", "source",
-	"director_id", "created", jsonKeySHA256, "kind", "cid", "created_by",
+	"director_id", "created", jsonKeySHA256, provenanceKindKey, provenanceCIDKey, "created_by",
 	"director_refs", "stemcell_refs", "director_tags",
 }
 

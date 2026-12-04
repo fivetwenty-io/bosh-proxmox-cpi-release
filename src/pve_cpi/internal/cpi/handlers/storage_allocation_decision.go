@@ -12,6 +12,8 @@ import (
 const (
 	allocationKindDisk               = "disk"
 	allocationEvidenceIDField        = "allocation_id"
+	allocationEvidenceKindField      = "kind"
+	mutationKindField                = "kind"
 	allocationEvidenceOperationField = "operation"
 	decisionActionAdopt              = "adopt"
 )

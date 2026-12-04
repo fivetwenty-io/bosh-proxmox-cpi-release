@@ -106,11 +106,11 @@ func isParkerProtectionParameters(raw json.RawMessage) bool {
 		return false
 	}
 	for key := range fields {
-		if key != "version" && key != "kind" && key != pveConfigKeyDigest {
+		if key != "version" && key != mutationKindField && key != pveConfigKeyDigest {
 			return false
 		}
 	}
-	kind, _ := fields["kind"].(string)
+	kind, _ := fields[mutationKindField].(string)
 	return fields["version"] == float64(1) && (kind == parkerProtectionOnKind || kind == parkerProtectionOffKind)
 }
 
@@ -133,7 +133,7 @@ func parkerProtectionStepParameters(fields map[string]any) json.RawMessage {
 	if value {
 		kind = parkerProtectionOnKind
 	}
-	raw, err := json.Marshal(map[string]any{"version": 1, "kind": kind})
+	raw, err := json.Marshal(map[string]any{"version": 1, mutationKindField: kind})
 	if err != nil {
 		return nil
 	}

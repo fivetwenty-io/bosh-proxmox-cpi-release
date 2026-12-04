@@ -140,7 +140,7 @@ func managedDiskOwnershipProof(rd resolvedDisk) (aj.Verification, error) {
 	}
 	id, body, err := aj.VerificationEvidence(map[string]any{
 		"observed_at": time.Now().UTC(), "scope": "targeted_live_disk_ownership",
-		"allocation_id": rd.allocation.record.ID, "namespace": rd.allocation.record.Namespace,
+		allocationEvidenceIDField: rd.allocation.record.ID, "namespace": rd.allocation.record.Namespace,
 		"volume": rd.volid, resourceTypeNode: rd.allocation.provenance.Node, "backing": rd.allocation.provenance.Backing,
 	})
 	if err != nil {
@@ -568,7 +568,7 @@ func (m *managedDiskLifecycle) judgeDeletion(ctx context.Context, report Storage
 	id, body, err := aj.VerificationEvidence(map[string]any{
 		"started_at": report.StartedAt, "completed_at": report.CompletedAt,
 		"complete": report.Complete, "vm_scan_complete": report.VMScanComplete,
-		"allocation_id": m.handle.Record().ID, "evidence": report.Evidence,
+		allocationEvidenceIDField: m.handle.Record().ID, "evidence": report.Evidence,
 		"issues": report.Issues, "conflicts": report.Conflicts,
 	})
 	if err != nil {

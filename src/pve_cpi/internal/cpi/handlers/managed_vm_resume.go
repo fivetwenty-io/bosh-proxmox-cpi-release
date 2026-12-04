@@ -206,7 +206,7 @@ func resumeManagedVM(ctx context.Context, deps Deps, parsed *createVMParsedArgs,
 		if err := storageAuditGateError(ctx, deps, "unsubmitted VM generation inspection", audit, storageAuditGateAll); err != nil {
 			return nil, err
 		}
-		proof, err := storageAllocationVerification(audit, map[string]any{"operation": "unsubmitted VM generation inspection", "allocation_id": record.ID, "outcome": "no mutation intent and no remote allocation provenance"})
+		proof, err := storageAllocationVerification(audit, map[string]any{"operation": "unsubmitted VM generation inspection", allocationEvidenceIDField: record.ID, "outcome": "no mutation intent and no remote allocation provenance"})
 		if err != nil {
 			return nil, err
 		}
@@ -241,7 +241,8 @@ func resumeManagedVM(ctx context.Context, deps Deps, parsed *createVMParsedArgs,
 // cleanupUnsubmittedRoot admits, which is the lone root clone or import that
 // PVE never answered with a task.
 func managedVMUnsubmittedRootStep(record aj.Record) (aj.Step, bool) {
-	for _, step := range record.Steps {
+	for index := range record.Steps {
+		step := record.Steps[index]
 		if step.Attempt == record.ActiveAttempt() && cleanupUnsubmittedRoot(step, record) {
 			return step, true
 		}
@@ -358,7 +359,8 @@ func finalizeClosedRootOnResume(
 	ctx context.Context, deps Deps, journal *aj.Journal, handle *aj.Handle, record aj.Record,
 ) (any, error) {
 	last := record.ActiveAttempt()
-	for _, step := range record.Steps {
+	for index := range record.Steps {
+		step := record.Steps[index]
 		if step.Attempt != last {
 			continue
 		}
@@ -386,7 +388,7 @@ func finalizeClosedRootOnResume(
 func finalizeUnsubmittedRootOnResume(handle *aj.Handle, closed aj.Record, proof aj.Verification) error {
 	id, payload, err := aj.VerificationEvidence(map[string]any{
 		allocationEvidenceOperationField: "unsubmitted root retry finalize",
-		"allocation_id":                  closed.ID,
+		allocationEvidenceIDField:        closed.ID,
 		"absence_evidence_id":            proof.EvidenceID,
 		"record_updated_at":              closed.UpdatedAt,
 		"outcome":                        "frozen plan allows no further attempt",
