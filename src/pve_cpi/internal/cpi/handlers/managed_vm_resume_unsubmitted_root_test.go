@@ -17,7 +17,9 @@ import (
 
 	aj "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/config"
+	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/cpi"
 	cpierrors "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/errors"
+	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/jsonrpc"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/log"
 	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/pve"
 	"github.com/fivetwenty-io/proxmox-apiclient-go/v3/pkg/api/cluster"
@@ -42,6 +44,10 @@ type retryRootClient struct {
 	haPresent bool
 	haErr     error
 	haReads   int
+	// failProofAfterRoot makes every task read fail once a queued root error
+	// has been returned, so the failing call's own absence proof refuses and
+	// the record stays as the failed root left it.
+	failProofAfterRoot bool
 }
 
 func (c *retryRootClient) QEMU() qemu.Service {
@@ -71,6 +77,9 @@ func (q *retryRootQEMU) Create(ctx context.Context, node string, params map[stri
 	if len(q.c.rootErrs) > 0 {
 		err := q.c.rootErrs[0]
 		q.c.rootErrs = q.c.rootErrs[1:]
+		if q.c.failProofAfterRoot {
+			q.c.taskErr = errRetryRootProofBlocked
+		}
 		return "", err
 	}
 	return q.managedVMEntryQEMU.Create(ctx, node, params)
@@ -118,20 +127,52 @@ func (r *retryRootCluster) GetHaResources(ctx context.Context, sid string) (*clu
 	return r.managedVMEntryCluster.GetHaResources(ctx, sid)
 }
 
+// errRetryRootProofBlocked is the task read failure failProofAfterRoot sets.
+var errRetryRootProofBlocked = errors.New("task list blocked by the test")
+
 type retryRootCase struct {
-	deps      Deps
-	client    *retryRootClient
-	journal   *aj.Journal
-	directory string
-	args      []json.RawMessage
-	failed    aj.Record
+	deps       Deps
+	client     *retryRootClient
+	journal    *aj.Journal
+	directory  string
+	args       []json.RawMessage
+	failed     aj.Record
+	dispatcher *cpi.Dispatcher
 }
 
-// retryRootFixture builds a managed import create whose VMID range holds
-// exactly two IDs, and runs the first create_vm, whose root call fails with
-// rootErr. fallback is the placement fallback budget, and nil leaves the
-// default of no fallback.
+// retryRootFixture builds the case newRetryRootCase builds and runs the first
+// create_vm through the dispatcher, with its root call failing with rootErr.
+// The task reads fail once the root call has failed, so that call's own
+// absence proof refuses. The response must be a CloudError the Director does
+// not retry, and the record must keep the failed root step in
+// reconciliation_required. The task knob and read counters are reset before
+// the case returns.
 func retryRootFixture(t *testing.T, fallback *int, rootErr error) *retryRootCase {
+	t.Helper()
+	c := newRetryRootCase(t, fallback, rootErr)
+	c.client.failProofAfterRoot = true
+	resp := c.dispatchCreate(t)
+	if resp.Error == nil || resp.Error.Type != string(cpierrors.TypeCloud) || resp.Error.OkToRetry {
+		t.Fatalf("the first create_vm answered %+v, want a CloudError the Director does not retry", resp.Error)
+	}
+	c.client.failProofAfterRoot = false
+	c.client.taskErr = nil
+	c.client.taskReads = nil
+	c.client.haReads = 0
+	c.failed = c.record(t)
+	if c.failed.State != aj.ReconciliationRequired || len(c.failed.Steps) != 1 ||
+		c.failed.Steps[0].State != aj.Planned || c.failed.Steps[0].UPID != "" ||
+		c.failed.Steps[0].Kind != managedVMStepCreate || c.client.creates != 0 || c.client.rootCalls != 1 {
+		t.Fatalf("failed root call left %+v, creates=%d roots=%d", c.failed, c.client.creates, c.client.rootCalls)
+	}
+	return c
+}
+
+// newRetryRootCase builds a managed import create whose VMID range holds
+// exactly two IDs, with root calls that fail in turn with rootErrs and then
+// succeed. fallback is the placement fallback budget, and nil leaves the
+// default of no fallback. It sends no request.
+func newRetryRootCase(t *testing.T, fallback *int, rootErrs ...error) *retryRootCase {
 	t.Helper()
 	directory := t.TempDir()
 	if err := os.Chmod(directory, 0700); err != nil {
@@ -169,7 +210,7 @@ func retryRootFixture(t *testing.T, fallback *int, rootErr error) *retryRootCase
 		managedVMEntryClient: &managedVMEntryClient{
 			diagnosticVMClient: diagnosticVMClient{managedDiskTestPVE{state: state}}, journal: journal,
 		},
-		rootErrs: []error{rootErr},
+		rootErrs: rootErrs,
 		active:   map[string][]string{},
 	}
 	args := []json.RawMessage{
@@ -181,16 +222,19 @@ func retryRootFixture(t *testing.T, fallback *int, rootErr error) *retryRootCase
 		deps:   Deps{Config: cfg, PVE: client, Logger: log.NewNopLogger()},
 		client: client, journal: journal, directory: directory, args: args,
 	}
-	if _, err := createVM(t.Context(), c.deps, args); err == nil {
-		t.Fatal("the first create_vm survived a failed root call")
-	}
-	c.failed = c.record(t)
-	if c.failed.State != aj.ReconciliationRequired || len(c.failed.Steps) != 1 ||
-		c.failed.Steps[0].State != aj.Planned || c.failed.Steps[0].UPID != "" ||
-		c.failed.Steps[0].Kind != managedVMStepCreate || client.creates != 0 || client.rootCalls != 1 {
-		t.Fatalf("failed root call left %+v, creates=%d roots=%d", c.failed, client.creates, client.rootCalls)
-	}
+	c.dispatcher = cpi.NewDispatcher(log.NewNopLogger())
+	RegisterAll(c.dispatcher, c.deps)
 	return c
+}
+
+// dispatchCreate sends create_vm through the dispatcher with every handler
+// the CPI registers, so the response carries the wire type and retry flag the
+// Director reads.
+func (c *retryRootCase) dispatchCreate(t *testing.T) *jsonrpc.Response {
+	t.Helper()
+	return c.dispatcher.Handle(t.Context(), &jsonrpc.Request{
+		Method: "create_vm", Arguments: c.args, Context: jsonrpc.Context{RequestID: "retry-root"},
+	})
 }
 
 func (c *retryRootCase) record(t *testing.T) aj.Record {
@@ -462,24 +506,16 @@ func (c *retryRootCase) recordByID(t *testing.T) aj.Record {
 }
 
 // requireFinalizedFresh checks a retry that settled the failed generation
-// with no attempt budget left: the error is definite and says a retry creates
-// the VM fresh, the generation is cleaned with its attempt closed and its
-// charges released, and the next create_vm builds the VM in a new generation.
+// with no attempt budget left. The error is a definite retriable one that
+// says the Director's retry creates the VM from scratch, the generation is
+// cleaned with its attempt closed and its charges released, and the next
+// create_vm builds the VM in a new generation.
 func (c *retryRootCase) requireFinalizedFresh(t *testing.T, err error) {
 	t.Helper()
 	if err == nil {
 		t.Fatal("a retry with no attempt budget planned a new attempt")
 	}
-	var cloud *cpierrors.Error
-	if !errors.As(err, &cloud) || cloud.Type() != cpierrors.TypeCloud || cloud.OkToRetry() ||
-		!cpierrors.IsDefinite(err) {
-		t.Fatalf("result is not a definite cloud error: %T %v", err, err)
-	}
-	for _, part := range []string{c.failed.ID, "cleaned", "creates the VM fresh"} {
-		if !strings.Contains(err.Error(), part) {
-			t.Fatalf("error %q does not name %q", err, part)
-		}
-	}
+	requireFinalizedRetriable(t, err, c.failed.ID)
 	record := c.recordByID(t)
 	if record.State != aj.Cleaned || StorageAllocationCharging(record.State) {
 		t.Fatalf("settled generation = %s, want cleaned", record.State)
@@ -573,5 +609,28 @@ func TestManagedVMResumeClosedRootWithoutEvidenceNeedsFinalizeCleanup(t *testing
 	if !reflect.DeepEqual(before, diagnosticFiles(t, c.directory)) || c.client.rootCalls != 1 ||
 		c.client.haReads != 0 || len(c.client.taskReads) != 0 {
 		t.Fatal("a refused retry read PVE, changed the journal, or sent a root call")
+	}
+}
+
+// finalizedRootText is what the finalize error must say: which allocation it
+// was, that the CPI marked it cleaned, and that the Director's retry creates
+// the VM from scratch.
+var finalizedRootText = []string{"marked the allocation cleaned", "This call created no VM",
+	"the CPI starts a new allocation and creates the VM from scratch"}
+
+// requireFinalizedRetriable checks the error a finalized unsubmitted root
+// returns. It must be definite, so the deadline never rewrites it, and
+// retriable, so create_vm answers VMCreationFailed with ok_to_retry set.
+func requireFinalizedRetriable(t *testing.T, err error, id string) {
+	t.Helper()
+	var cloud *cpierrors.Error
+	if !errors.As(err, &cloud) || cloud.Type() != cpierrors.TypeRetriableCloud || !cloud.OkToRetry() ||
+		!cpierrors.IsDefinite(err) {
+		t.Fatalf("result is not a definite retriable error: %T %v", err, err)
+	}
+	for _, part := range append([]string{id}, finalizedRootText...) {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("error %q does not name %q", err, part)
+		}
 	}
 }

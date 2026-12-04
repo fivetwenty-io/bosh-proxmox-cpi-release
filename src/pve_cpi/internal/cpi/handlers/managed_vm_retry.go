@@ -8,6 +8,7 @@ import (
 
 	aj "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/allocationjournal"
 	cpierrors "github.com/fivetwenty-io/bosh-proxmox-cpi/internal/errors"
+	"github.com/fivetwenty-io/bosh-proxmox-cpi/internal/log"
 )
 
 func beginManagedVMRetry(ctx context.Context, deps Deps, parsed *createVMParsedArgs, selection *StoragePlacementSelection, handle *aj.Handle, next *managedVMPlan, proof aj.Verification) (*managedVMAllocation, error) {
@@ -126,6 +127,29 @@ func runManagedVMWithRetries(ctx context.Context, deps Deps, journal *aj.Journal
 		if errors.As(err, &heldRead) {
 			return nil, err
 		}
+		// A root clone or import that PVE refused before starting a task, or
+		// that never left the CPI, is settled here, in the call that saw it
+		// fail, rather than left for the Director's retry or an operator.
+		// The proof is the one a resuming retry runs, under the record lock
+		// this call already holds. When it fails, the record stays in
+		// reconciliation_required and the error goes back as it would have.
+		if step, ok := inCallUnsubmittedRoot(m.handle.Record()); ok {
+			runtime, settled, settleErr := settleRootFailureInCall(ctx, deps, journal, parsed, selection, m.handle, step)
+			if settled {
+				// The answer that goes back no longer carries PVE's refusal,
+				// so the log keeps it.
+				deps.Log(ctx).Warn("create_vm settled a root request PVE refused or never received",
+					log.String("allocation_id", m.handle.Record().ID), log.String("step", step.ID), log.Err(err))
+				if settleErr != nil {
+					return nil, settleErr
+				}
+				m = runtime
+				observed = nil
+				continue
+			}
+			deps.Log(ctx).Warn("create_vm could not settle the refused root request in this call",
+				log.String("allocation_id", m.handle.Record().ID), log.String("step", step.ID), log.Err(settleErr))
+		}
 		descriptor := m.prepared.plan.VMExecution
 		lastAttempt := descriptor == nil || descriptor.MaxAttempts <= m.handle.Record().ActiveAttempt()+1
 		// A snapshot that blocks a persistent disk's deferred park sits on
@@ -151,32 +175,87 @@ func runManagedVMWithRetries(ctx context.Context, deps Deps, journal *aj.Journal
 		if cleanupErr := m.handle.CompleteAttempt(aj.AttemptVerification{Verification: proof, OutcomesKnown: true}); cleanupErr != nil {
 			return nil, cleanupErr
 		}
-		parsed.storagePlan = nil
-		parsed.storageRuntime = nil
-		// The re-plan charges the same in-flight siblings a first placement
-		// charges, so a fallback attempt does not pile onto a share a peer
-		// claimed while this attempt was running. Our own record is excluded,
-		// which leaves the retry free to return to the share it already holds.
-		siblings, replanErr := journal.List()
-		if replanErr != nil {
-			return nil, replanErr
-		}
-		next, replanErr := prepareManagedVMPlan(ctx, deps, parsed, selection, siblings, m.handle.Record().ID)
-		if replanErr != nil {
-			return nil, managedVMPlanCPIError(replanErr)
-		}
-		proof, replanErr = proveManagedVMAttemptAbsent(ctx, deps, journal, m.handle.Record())
-		if replanErr != nil {
-			return nil, replanErr
-		}
-		runtime, replanErr := beginManagedVMRetry(ctx, deps, parsed, selection, m.handle, next, proof)
+		runtime, replanErr := beginManagedVMFallback(ctx, deps, journal, parsed, selection, m.handle)
 		if replanErr != nil {
 			return nil, replanErr
 		}
 		m = runtime
 		observed = nil
-		deps.recordStoragePlacement(ctx, selection, "fallback")
 	}
+}
+
+// beginManagedVMFallback plans and begins the next attempt of a record whose
+// last attempt is closed. It re-plans, proves the closed attempt absent, and
+// freezes the new attempt, which picks a VMID the closed attempt's steps
+// still hold off.
+func beginManagedVMFallback(ctx context.Context, deps Deps, journal *aj.Journal, parsed *createVMParsedArgs, selection *StoragePlacementSelection, handle *aj.Handle) (*managedVMAllocation, error) {
+	parsed.storagePlan = nil
+	parsed.storageRuntime = nil
+	// The re-plan charges the same in-flight siblings a first placement
+	// charges, so a fallback attempt does not pile onto a share a peer
+	// claimed while this attempt was running. Our own record is excluded,
+	// which leaves the retry free to return to the share it already holds.
+	siblings, err := journal.List()
+	if err != nil {
+		return nil, err
+	}
+	next, err := prepareManagedVMPlan(ctx, deps, parsed, selection, siblings, handle.Record().ID)
+	if err != nil {
+		return nil, managedVMPlanCPIError(err)
+	}
+	proof, err := proveManagedVMAttemptAbsent(ctx, deps, journal, handle.Record())
+	if err != nil {
+		return nil, err
+	}
+	runtime, err := beginManagedVMRetry(ctx, deps, parsed, selection, handle, next, proof)
+	if err != nil {
+		return nil, err
+	}
+	deps.recordStoragePlacement(ctx, selection, "fallback")
+	return runtime, nil
+}
+
+// inCallUnsubmittedRoot returns the root step of record's open attempt when
+// the call's root request just failed in a way the call may settle itself.
+// The record must be in reconciliation_required with the lone planned root
+// step cleanupUnsubmittedRoot admits, and that step must hold evidence that
+// PVE refused the request before starting a task or that the request never
+// left the CPI. Any other failure keeps its own handling.
+func inCallUnsubmittedRoot(record aj.Record) (aj.Step, bool) {
+	if record.State != aj.ReconciliationRequired {
+		return aj.Step{}, false
+	}
+	step, ok := managedVMUnsubmittedRootStep(record)
+	if !ok {
+		return aj.Step{}, false
+	}
+	if _, settles := rootSubmissionSettles(record, step.ID); !settles {
+		return aj.Step{}, false
+	}
+	return step, true
+}
+
+// settleRootFailureInCall settles the unsubmitted root step of the call's
+// own record. settled reports whether the attempt was closed. When it was not,
+// err says why, the record is unchanged, and the caller handles the root
+// failure as it would have. When it was and the frozen plan allows another
+// attempt, the call begins it and returns its runtime. When no attempt
+// remains, the call finalizes the record to cleaned and err is the definite
+// retriable error that sends the Director's retry to a new generation.
+func settleRootFailureInCall(ctx context.Context, deps Deps, journal *aj.Journal, parsed *createVMParsedArgs, selection *StoragePlacementSelection, handle *aj.Handle, step aj.Step) (runtime *managedVMAllocation, settled bool, err error) {
+	closed, proof, err := settleUnsubmittedRoot(ctx, deps, journal, handle, step)
+	if err != nil {
+		return nil, false, err
+	}
+	plan, err := activeStorageAllocationPlan(closed)
+	if err != nil {
+		return nil, true, err
+	}
+	if managedVMAttemptBudgetSpent(plan, closed) {
+		return nil, true, finalizeUnsubmittedRootOnResume(handle, closed, proof)
+	}
+	runtime, err = beginManagedVMFallback(ctx, deps, journal, parsed, selection, handle)
+	return runtime, true, err
 }
 
 // rollbackManagedVMAfterLockTimeout ends a create_vm whose persistent disk

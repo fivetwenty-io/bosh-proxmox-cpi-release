@@ -278,18 +278,9 @@ func settleRefusedRootOnResume(
 	step aj.Step,
 	continuation managedVMContinuation,
 ) (any, error) {
-	record := handle.Record()
-	if _, settles := rootSubmissionSettles(record, step.ID); !settles || record.State != aj.ReconciliationRequired {
-		return nil, unsubmittedRootRetryRefusal(record, step,
-			"holds no evidence that PVE refused the request before starting a task or that it was never sent", nil)
-	}
-	proof, err := proveUnsubmittedRootOnResume(ctx, deps, journal, record, step)
+	closed, proof, err := settleUnsubmittedRoot(ctx, deps, journal, handle, step)
 	if err != nil {
 		return nil, err
-	}
-	closed, err := closeUnsubmittedRootAttempt(handle, record, proof)
-	if err != nil {
-		return nil, unsubmittedRootRetryRefusal(record, step, "could not be closed", err)
 	}
 	if managedVMAttemptBudgetSpent(plan, closed) {
 		return nil, finalizeUnsubmittedRootOnResume(handle, closed, proof)
@@ -298,6 +289,35 @@ func settleRefusedRootOnResume(
 		return nil, cpierrors.Cloud("closed VM attempt requires frozen-plan retry executor")
 	}
 	return continuation(ctx, deps, parsed, selection, journal, handle, plan, nil)
+}
+
+// settleUnsubmittedRoot settles the unsubmitted root step of the record that
+// handle holds, under the record lock the caller already holds. It requires
+// the record to be in reconciliation_required with evidence that PVE refused
+// the root request before starting a task, or that the request never left the
+// CPI. It then runs the fresh absence proof and closes the attempt with no
+// submission verified, which releases the root step's charges in the same
+// write. It returns the closed record and the proof that closed it. Any
+// failure leaves the record as it was and comes back as the definite refusal
+// that points at operator cleanup. Both a retry that resumes the record and
+// the create_vm call whose root just failed settle through here.
+func settleUnsubmittedRoot(
+	ctx context.Context, deps Deps, journal *aj.Journal, handle *aj.Handle, step aj.Step,
+) (aj.Record, aj.Verification, error) {
+	record := handle.Record()
+	if _, settles := rootSubmissionSettles(record, step.ID); !settles || record.State != aj.ReconciliationRequired {
+		return aj.Record{}, aj.Verification{}, unsubmittedRootRetryRefusal(record, step,
+			"holds no evidence that PVE refused the request before starting a task or that it was never sent", nil)
+	}
+	proof, err := proveUnsubmittedRootOnResume(ctx, deps, journal, record, step)
+	if err != nil {
+		return aj.Record{}, aj.Verification{}, err
+	}
+	closed, err := closeUnsubmittedRootAttempt(handle, record, proof)
+	if err != nil {
+		return aj.Record{}, aj.Verification{}, unsubmittedRootRetryRefusal(record, step, "could not be closed", err)
+	}
+	return closed, proof, nil
 }
 
 // proveUnsubmittedRootOnResume runs the retry's fresh absence proof for the
@@ -359,8 +379,10 @@ func finalizeClosedRootOnResume(
 // absence proof that closed it, or a fresh one when the attempt was closed
 // earlier. The generation moves to cleaned, which releases its charges and
 // closes it, so the next create_vm for the agent starts a new generation and
-// creates the VM fresh. The retry still fails, with a definite error that
-// says so, because this call created no VM to return.
+// creates the VM from scratch. This call created no VM to return, so it
+// fails, with a definite retriable error. On create_vm the Director reads
+// that as VMCreationFailed with ok_to_retry set, and its retry, under the
+// same agent ID, is the create_vm that starts the new generation.
 func finalizeUnsubmittedRootOnResume(handle *aj.Handle, closed aj.Record, proof aj.Verification) error {
 	id, payload, err := aj.VerificationEvidence(map[string]any{
 		allocationEvidenceOperationField: "unsubmitted root retry finalize",
@@ -380,9 +402,11 @@ func finalizeUnsubmittedRootOnResume(handle *aj.Handle, closed aj.Record, proof 
 	if err := handle.Save(final); err != nil {
 		return errors.Join(unsubmittedRootFinalizeRefusal(closed), storageDecisionSourceError(err))
 	}
-	return cpierrors.Definite(cpierrors.Cloud(
-		"allocation %s settled its unsubmitted root attempt with no submission verified, and its frozen plan "+
-			"allows no further attempt, so it was released as cleaned; retrying create_vm creates the VM fresh",
+	return cpierrors.Definite(cpierrors.Retriable(
+		"PVE never started the root disk request of allocation %s, and its frozen plan allows no other "+
+			"attempt, so the CPI marked the allocation cleaned and released its storage charges. This call "+
+			"created no VM. When the Director retries create_vm, the CPI starts a new allocation and creates "+
+			"the VM from scratch.",
 		closed.ID))
 }
 
