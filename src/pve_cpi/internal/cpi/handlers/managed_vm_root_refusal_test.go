@@ -283,6 +283,8 @@ func TestManagedVMRootUnansweredFailureRecordsUnknown(t *testing.T) {
 		{"sdk timeout", &sdkerrors.TimeoutError{Operation: "POST /nodes/pve-a/qemu/9000/clone", Duration: "30s"}},
 		{"transport error", &sdkerrors.ConnectionError{Host: "pve-a", Port: 8006, Message: "connection reset by peer"}},
 		{"plain error", errors.New("connection lost")},
+		{"408", &sdkerrors.APIError{HTTPCode: 408, Message: "Request Timeout"}},
+		{"429", &sdkerrors.APIError{HTTPCode: 429, Message: "Too Many Requests"}},
 		{"501", &sdkerrors.APIError{HTTPCode: 501, Message: "Not Implemented"}},
 		{"502", &sdkerrors.APIError{HTTPCode: 502, Message: "Bad Gateway"}},
 		{"503", &sdkerrors.APIError{HTTPCode: 503, Message: "Service Unavailable"}},
@@ -482,7 +484,9 @@ func TestUncertainEvidenceRefusedStillMovesRecord(t *testing.T) {
 func TestClassifyRootSubmissionFailure(t *testing.T) {
 	for status := 400; status <= 599; status++ {
 		outcome, got := classifyRootSubmissionFailure(&sdkerrors.APIError{HTTPCode: status, Message: "answer"})
-		refused := status <= 499 || status == 500
+		// A proxy can answer 408 or 429 after it has forwarded the request,
+		// so neither is a refusal we trust.
+		refused := status <= 499 && status != 408 && status != 429 || status == 500
 		switch {
 		case refused && (outcome != rootSubmissionRefused || got != status):
 			t.Errorf("status %d = %s %d, want answered_refusal %d", status, outcome, got, status)
@@ -560,6 +564,8 @@ func TestRootSubmissionRefusalReadsOnlyQualifyingEvidence(t *testing.T) {
 		{"status 501", withEvidence(func(e *rootSubmissionEvidence) { e.HTTPStatus = 501 }, nil), step.ID},
 		{"status 595", withEvidence(func(e *rootSubmissionEvidence) { e.HTTPStatus = 595 }, nil), step.ID},
 		{"status 399", withEvidence(func(e *rootSubmissionEvidence) { e.HTTPStatus = 399 }, nil), step.ID},
+		{"status 408", withEvidence(func(e *rootSubmissionEvidence) { e.HTTPStatus = 408 }, nil), step.ID},
+		{"status 429", withEvidence(func(e *rootSubmissionEvidence) { e.HTTPStatus = 429 }, nil), step.ID},
 		{"no status", withEvidence(func(e *rootSubmissionEvidence) { e.HTTPStatus = 0 }, nil), step.ID},
 		{"unknown outcome", withEvidence(func(e *rootSubmissionEvidence) {
 			e.Outcome = rootSubmissionUnknown

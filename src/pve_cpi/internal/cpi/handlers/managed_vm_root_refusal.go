@@ -17,16 +17,19 @@ const (
 	// rootSubmissionNotSent is a request the client refused before it sent
 	// anything to PVE.
 	rootSubmissionNotSent rootSubmissionOutcome = "not_sent"
-	// rootSubmissionRefused is PVE's own answer of 400 to 499 or exactly 500.
-	// qemu-server's clone_vm and create_vm make every check that fails this
-	// way before fork_worker, and fork_worker kills a child it forked before
-	// the worker body runs when it fails itself, so no task was started.
+	// rootSubmissionRefused is PVE's own answer of 400 to 499, other than 408
+	// and 429, or exactly 500. qemu-server's clone_vm and create_vm make every
+	// check that fails this way before fork_worker, and fork_worker kills a
+	// child it forked before the worker body runs when it fails itself, so no
+	// task was started.
 	rootSubmissionRefused rootSubmissionOutcome = "answered_refusal"
 	// rootSubmissionUnknown is every other failure. That covers a timeout, an
-	// ended context, a transport error, a 200 whose body held no UPID, and any
-	// status from 501 to 599. pveproxy forwards the request to the URL's node
-	// with a 30 second timeout and passes a transport failure back as a 59x,
-	// so the remote node may already have forked a worker.
+	// ended context, a transport error, a 200 whose body held no UPID, a 408 or
+	// a 429, and any status from 501 to 599. A proxy in front of pveproxy can
+	// answer 408 or 429 on its own after it has forwarded the request, so
+	// neither proves that PVE refused it. pveproxy forwards the request to the
+	// URL's node with a 30 second timeout and passes a transport failure back
+	// as a 59x, so the remote node may already have forked a worker.
 	rootSubmissionUnknown rootSubmissionOutcome = "unknown"
 )
 
@@ -58,8 +61,12 @@ type rootSubmissionEvidence struct {
 
 // rootSubmissionRefusalStatus reports whether status is one that PVE gives
 // only before it starts a clone or create task, which is 400 to 499 or
-// exactly 500.
+// exactly 500. It leaves out 408 and 429, because a proxy in front of
+// pveproxy can send either after it has forwarded the request.
 func rootSubmissionRefusalStatus(status int) bool {
+	if status == 408 || status == 429 {
+		return false
+	}
 	return status >= 400 && status <= 499 || status == 500
 }
 
@@ -121,7 +128,8 @@ func rootSubmissionVerification(record aj.Record, call ManagedAllocationMutation
 // the step to be a planned root step with no UPID and no volume, and every
 // root submission verification for the step to be informational, to name this
 // record and the step's call, and to hold outcome answered_refusal with a
-// status of 400 to 499 or exactly 500. Any other root submission evidence for
+// status that rootSubmissionRefusalStatus admits, which is 400 to 499 other
+// than 408 and 429, or exactly 500. Any other root submission evidence for
 // the step withdraws the refusal. It accepts any 500, so no path that settles
 // a step reads it: the retry and the cleanup read rootSubmissionSettles,
 // which accepts a 500 only for a known pre-fork refusal.
