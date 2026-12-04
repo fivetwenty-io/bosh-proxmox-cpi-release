@@ -284,6 +284,7 @@ func TestManagedVMResumeSettlesAnsweredRootRefusal(t *testing.T) {
 				!strings.Contains(completion.EvidenceJSON, `"task_scope":"root_request_tasks_absent"`) {
 				t.Fatalf("first attempt not closed as unsubmitted: %+v", completion)
 			}
+			requireRootChargesReleased(t, record, 0)
 			if !slices.Contains(c.client.taskReads, fmt.Sprintf("n1/%d", c.vmid())) || c.client.haReads == 0 {
 				t.Fatalf("retry skipped the task or HA read: tasks %v ha %d", c.client.taskReads, c.client.haReads)
 			}
@@ -487,6 +488,7 @@ func (c *retryRootCase) requireFinalizedFresh(t *testing.T, err error) {
 		!record.Attempts[0].Completion.NoSubmissionVerified {
 		t.Fatalf("the settled attempt was not closed: %+v", record.Attempts)
 	}
+	requireRootChargesReleased(t, record, 0)
 	if c.client.creates != 0 || c.client.rootCalls != 1 {
 		t.Fatalf("creates=%d roots=%d", c.client.creates, c.client.rootCalls)
 	}
@@ -540,6 +542,7 @@ func (c *retryRootCase) closeWithoutFinalize(t *testing.T) {
 	if !cleanupClosedUnsubmittedRoot(closed) {
 		t.Fatal("closing left no closed unsubmitted root")
 	}
+	requireRootChargesReleased(t, closed, 0)
 }
 
 // A retry that finds the attempt closed but not finalized proves absence

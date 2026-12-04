@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -135,7 +136,8 @@ func unsubmittedRootStep(step aj.Step, record aj.Record, attempt int) bool {
 	if target.StorageID != step.Target.Storage || target.BackingKey != step.Target.Backing {
 		return false
 	}
-	if !cleanupRoleChargesMatchPlan(step, plan, storageRoleRoot) {
+	if !cleanupRoleChargesMatchPlan(step, plan, storageRoleRoot) &&
+		!(unsubmittedAttemptClosed(record, attempt) && cleanupRoleChargesReleased(step, plan, storageRoleRoot)) {
 		return false
 	}
 	if step.Kind == managedVMStepCreate {
@@ -145,6 +147,43 @@ func unsubmittedRootStep(step aj.Step, record aj.Record, attempt int) bool {
 		return false
 	}
 	return target.Source.TemplateVMID > 0 && target.Source.Node != ""
+}
+
+// unsubmittedAttemptClosed reports whether attempt of record is closed with
+// proof that none of its steps was submitted.
+func unsubmittedAttemptClosed(record aj.Record, attempt int) bool {
+	if attempt < 0 || attempt >= len(record.Attempts) {
+		return false
+	}
+	proof := record.Attempts[attempt].Completion
+	return proof != nil && proof.NoSubmissionVerified
+}
+
+// cleanupRoleChargesReleased reports whether step names exactly the plan's
+// charges for role, in any order, with every byte count zero. That is how
+// closing an unsubmitted attempt leaves its root step: the step keeps the
+// backing and domain it would have charged and gives back the bytes. A
+// closed attempt that a build before that release wrote still holds the full
+// plan charges, which cleanupRoleChargesMatchPlan accepts.
+func cleanupRoleChargesReleased(step aj.Step, plan *StorageAllocationPlan, role string) bool {
+	var expected []aj.Charge
+	for index := range plan.Charges {
+		charge := &plan.Charges[index]
+		if charge.Charge.Role == role {
+			expected = append(expected, aj.Charge{Backing: charge.CapacityKey, Domain: charge.DomainKey})
+		}
+	}
+	if len(expected) == 0 || len(expected) != len(step.Charges) {
+		return false
+	}
+	for _, charge := range step.Charges {
+		index := slices.Index(expected, charge)
+		if index < 0 {
+			return false
+		}
+		expected = append(expected[:index], expected[index+1:]...)
+	}
+	return true
 }
 
 // unsubmittedRootQuietUntil returns when record leaves its quiet period and
@@ -485,14 +524,17 @@ func unsubmittedRootTaskRefusal(step aj.Step, err error) error {
 
 // closeUnsubmittedRootAttempt closes record's open attempt with proof as a
 // verified outcome in which nothing was submitted, and returns the record the
-// journal saved. The journal checks the attempt's shape again on its own. A
-// record whose attempt an earlier cleanup already closed comes back as it is.
+// journal saved. The same write releases the root step's charges, because
+// nothing of the attempt exists on storage and a later attempt of the record
+// charges its own root. The journal checks the attempt's shape again on its
+// own. A record whose attempt an earlier cleanup already closed comes back as
+// it is.
 func closeUnsubmittedRootAttempt(handle *aj.Handle, record aj.Record, proof aj.Verification) (aj.Record, error) {
 	if len(record.Attempts) > 0 && record.Attempts[len(record.Attempts)-1].Completion != nil {
 		return record, nil
 	}
 	attempt := aj.AttemptVerification{Verification: proof, NoSubmissionVerified: true, OutcomesKnown: true}
-	if err := handle.CompleteAttempt(attempt); err != nil {
+	if err := handle.CompleteUnsubmittedAttempt(attempt); err != nil {
 		refusal := storageRefusal(
 			"the journal refused to close the unsubmitted root step's attempt with no submission verified")
 		return aj.Record{}, errors.Join(refusal, storageDecisionSourceError(err))

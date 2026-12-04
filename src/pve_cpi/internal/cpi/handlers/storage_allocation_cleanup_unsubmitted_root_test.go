@@ -342,8 +342,8 @@ func requireUnsubmittedRootSettled(t *testing.T, f *unsubmittedRootFixtureState,
 	if StorageAllocationCharging(got.State) || !StorageAllocationCharging(f.record.State) {
 		t.Fatal("cleanup did not release the record's charges")
 	}
-	if !reflect.DeepEqual(got.Steps, f.record.Steps) {
-		t.Fatal("cleanup changed the recorded root step")
+	if !reflect.DeepEqual(got.Steps, releasedRootSteps(f.record.Steps, 0)) {
+		t.Fatalf("cleanup changed the recorded root step beyond releasing its charges: %+v", got.Steps)
 	}
 	if len(got.Attempts) != 1 || got.Attempts[0].Completion == nil {
 		t.Fatalf("attempts = %+v, want one closed attempt", got.Attempts)
@@ -722,7 +722,7 @@ func (f *unsubmittedRootFixtureState) closeAttempt(t *testing.T) {
 		ArtifactDispositionVerified: true,
 	}
 	attempt := aj.AttemptVerification{Verification: proof, NoSubmissionVerified: true, OutcomesKnown: true}
-	if err = h.CompleteAttempt(attempt); err != nil {
+	if err = h.CompleteUnsubmittedAttempt(attempt); err != nil {
 		t.Fatal(err)
 	}
 	f.record = h.Record()
@@ -797,6 +797,15 @@ func TestCleanupClosedUnsubmittedRootShape(t *testing.T) {
 			r.Steps = append(r.Steps, unsubmittedRootSecondStep())
 		},
 		"terminal record": func(r *aj.Record) { r.State = aj.Cleaned },
+		"partly released charge": func(r *aj.Record) {
+			r.Steps[0].Charges = slices.Clone(r.Steps[0].Charges)
+			r.Steps[0].Charges[0].PlannedBytes, r.Steps[0].Charges[0].OutstandingBytes = 1, 1
+		},
+		"released charge on another backing": func(r *aj.Record) {
+			r.Steps[0].Charges = slices.Clone(r.Steps[0].Charges)
+			r.Steps[0].Charges[0].Backing = "elsewhere"
+		},
+		"released charge dropped": func(r *aj.Record) { r.Steps[0].Charges = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			record := closed
@@ -810,5 +819,57 @@ func TestCleanupClosedUnsubmittedRootShape(t *testing.T) {
 				t.Fatal("shape admitted")
 			}
 		})
+	}
+}
+
+// releasedRootSteps returns steps with every charge of attempt zeroed, which
+// is what closing an unsubmitted root attempt writes.
+func releasedRootSteps(steps []aj.Step, attempt int) []aj.Step {
+	out := slices.Clone(steps)
+	for index := range out {
+		if out[index].Attempt != attempt {
+			continue
+		}
+		out[index].Charges = slices.Clone(out[index].Charges)
+		for k := range out[index].Charges {
+			charge := &out[index].Charges[k]
+			charge.PlannedBytes, charge.AcquiredBytes, charge.OutstandingBytes = 0, 0, 0
+		}
+	}
+	return out
+}
+
+// requireRootChargesReleased fails unless every charge of attempt's steps in
+// record is zero.
+func requireRootChargesReleased(t *testing.T, record aj.Record, attempt int) {
+	t.Helper()
+	seen := false
+	for _, step := range record.Steps {
+		if step.Attempt != attempt {
+			continue
+		}
+		for _, charge := range step.Charges {
+			seen = true
+			if charge.PlannedBytes != 0 || charge.AcquiredBytes != 0 || charge.OutstandingBytes != 0 {
+				t.Fatalf("closed attempt %d step %s still charges %+v", attempt, step.ID, charge)
+			}
+		}
+	}
+	if !seen {
+		t.Fatalf("closed attempt %d keeps no charge entries to name its backing", attempt)
+	}
+}
+
+// A closed attempt whose charges a build before the release still holds in
+// full is the same settled shape, so cleanup and a retry still finish it.
+func TestCleanupClosedUnsubmittedRootAcceptsHeldCharges(t *testing.T) {
+	f := unsubmittedRootFixture(t, unsubmittedRootOptions{})
+	open := f.record
+	f.closeAttempt(t)
+	requireRootChargesReleased(t, f.record, 0)
+	held := f.record
+	held.Steps = slices.Clone(open.Steps)
+	if !cleanupClosedUnsubmittedRoot(held) {
+		t.Fatal("a closed attempt that still holds its planned charges was refused")
 	}
 }
