@@ -12,6 +12,8 @@ work as it lands; cutting a release renames it to the new version and dates it. 
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-03
+
 ### Fixed
 
 - `storage-journal cleanup` now settles a VM allocation whose root clone or import PVE never started. Such a record holds one planned root step with no task, which a node drain or a migration can leave behind when PVE refuses the request, and until now no cleanup form accepted it. The command needs `--authority-id`, `--previous-writer-fenced`, and `--remote-tasks-settled`. It refuses for 15 minutes after the record's last write, unless the record already holds evidence that PVE refused the request or that the CPI never sent it. It then proves from a fresh read that every node's active task list is empty and that no guest, volume, or HA resource holds the VMID anywhere in the cluster, and it sends nothing to PVE. A step that carries a task still needs the recovered receipt, so this form does not bypass that rule.
@@ -1581,7 +1583,8 @@ to end against a live cluster.
 
 - Initial PVE CPI spike: the JSON-RPC dispatcher, the first VM and disk methods, and the BOSH release skeleton.
 
-[Unreleased]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.2...HEAD
+[0.14.2]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.13.3...v0.14.0
 [0.13.3]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.13.2...v0.13.3
