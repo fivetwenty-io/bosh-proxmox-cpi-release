@@ -353,7 +353,7 @@ cpi storage-journal cleanup \
 
 The three attestations carry the same meaning as everywhere else. `--authority-id` names the operator who owns the journal write. `--previous-writer-fenced` asserts that no Director task and no CPI process is still working on this allocation. `--remote-tasks-settled` asserts that every request the stopped process sent to PVE has finished, including any whose answer was lost. We confirm both before we run the command.
 
-The CPI accepts only a record whose single step is that planned root clone or import, and whose target and charges match the frozen plan. It then checks the cluster for itself and refuses at the first check that fails.
+The CPI accepts only a record whose single step is that planned root clone or import, and whose target and charges match the frozen plan. It then checks the cluster for itself, and it refuses at the first of these checks that fails:
 
 - The storage audit must pass its gate and hold no evidence for the allocation.
 
