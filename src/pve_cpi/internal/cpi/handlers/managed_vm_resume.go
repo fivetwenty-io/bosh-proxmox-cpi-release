@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -176,7 +177,7 @@ func resumeManagedVM(ctx context.Context, deps Deps, parsed *createVMParsedArgs,
 	}
 	if managedVMAttemptClosed(record) {
 		if cleanupClosedUnsubmittedRoot(record) && managedVMAttemptBudgetSpent(plan, record) {
-			return nil, unsubmittedRootFinalizeRefusal(record)
+			return finalizeClosedRootOnResume(ctx, deps, journal, handle, record)
 		}
 		if continuation == nil {
 			return nil, cpierrors.Cloud("closed VM attempt requires frozen-plan retry executor")
@@ -282,32 +283,107 @@ func settleRefusedRootOnResume(
 		return nil, unsubmittedRootRetryRefusal(record, step,
 			"holds no evidence that PVE refused the request before starting a task or that it was never sent", nil)
 	}
-	nodes, err := clusterNodeNames(ctx, deps)
+	proof, err := proveUnsubmittedRootOnResume(ctx, deps, journal, record, step)
 	if err != nil {
-		return nil, unsubmittedRootRetryRefusal(record, step, "could not list the cluster nodes", err)
-	}
-	audit, err := AuditStorageAllocations(ctx, deps, journal, nodes)
-	if err != nil {
-		return nil, unsubmittedRootRetryRefusal(record, step, "could not audit the cluster's storage", err)
-	}
-	if err := storageAuditGateError(ctx, deps, "VM root retry", audit, storageAuditGateAll); err != nil {
-		return nil, unsubmittedRootRetryRefusal(record, step, "could not pass the storage audit", err)
-	}
-	proof, err := observeUnsubmittedRootAbsence(ctx, deps, record, step, nodes, audit, unsubmittedRootOwnTasks)
-	if err != nil {
-		return nil, unsubmittedRootRetryRefusal(record, step, "failed its absence proof", err)
+		return nil, err
 	}
 	closed, err := closeUnsubmittedRootAttempt(handle, record, proof)
 	if err != nil {
 		return nil, unsubmittedRootRetryRefusal(record, step, "could not be closed", err)
 	}
 	if managedVMAttemptBudgetSpent(plan, closed) {
-		return nil, unsubmittedRootFinalizeRefusal(closed)
+		return nil, finalizeUnsubmittedRootOnResume(handle, closed, proof)
 	}
 	if continuation == nil {
 		return nil, cpierrors.Cloud("closed VM attempt requires frozen-plan retry executor")
 	}
 	return continuation(ctx, deps, parsed, selection, journal, handle, plan, nil)
+}
+
+// proveUnsubmittedRootOnResume runs the retry's fresh absence proof for the
+// unsubmitted root step: the full storage audit and its gate, then the
+// own-tasks absence proof, which reads the active tasks, the guests and
+// volumes at the VMID, and the HA resource, and reads the tasks again last.
+// Every failure comes back as the retry's definite refusal.
+func proveUnsubmittedRootOnResume(
+	ctx context.Context, deps Deps, journal *aj.Journal, record aj.Record, step aj.Step,
+) (aj.Verification, error) {
+	nodes, err := clusterNodeNames(ctx, deps)
+	if err != nil {
+		return aj.Verification{}, unsubmittedRootRetryRefusal(record, step, "could not list the cluster nodes", err)
+	}
+	audit, err := AuditStorageAllocations(ctx, deps, journal, nodes)
+	if err != nil {
+		return aj.Verification{}, unsubmittedRootRetryRefusal(record, step,
+			"could not audit the cluster's storage", err)
+	}
+	if err := storageAuditGateError(ctx, deps, "VM root retry", audit, storageAuditGateAll); err != nil {
+		return aj.Verification{}, unsubmittedRootRetryRefusal(record, step, "could not pass the storage audit", err)
+	}
+	proof, err := observeUnsubmittedRootAbsence(ctx, deps, record, step, nodes, audit, unsubmittedRootOwnTasks)
+	if err != nil {
+		return aj.Verification{}, unsubmittedRootRetryRefusal(record, step, "failed its absence proof", err)
+	}
+	return proof, nil
+}
+
+// finalizeClosedRootOnResume handles a retry that finds the unsubmitted root
+// attempt already closed, with no attempt budget left, because an earlier
+// retry or cleanup stopped between closing the attempt and finalizing the
+// generation. When the record still holds evidence that PVE refused the root
+// request or never received it, the retry proves absence again and finalizes.
+// Without that evidence the retry cannot settle the generation itself and
+// points at operator finalize-cleanup with the record unchanged.
+func finalizeClosedRootOnResume(
+	ctx context.Context, deps Deps, journal *aj.Journal, handle *aj.Handle, record aj.Record,
+) (any, error) {
+	last := record.ActiveAttempt()
+	for _, step := range record.Steps {
+		if step.Attempt != last {
+			continue
+		}
+		if _, settles := rootSubmissionSettles(record, step.ID); !settles {
+			break
+		}
+		proof, err := proveUnsubmittedRootOnResume(ctx, deps, journal, record, step)
+		if err != nil {
+			return nil, err
+		}
+		return nil, finalizeUnsubmittedRootOnResume(handle, record, proof)
+	}
+	return nil, unsubmittedRootFinalizeRefusal(record)
+}
+
+// finalizeUnsubmittedRootOnResume finalizes a generation whose last allowed
+// attempt was an unsubmitted root attempt that is now closed. proof is the
+// absence proof that closed it, or a fresh one when the attempt was closed
+// earlier. The generation moves to cleaned, which releases its charges and
+// closes it, so the next create_vm for the agent starts a new generation and
+// creates the VM fresh. The retry still fails, with a definite error that
+// says so, because this call created no VM to return.
+func finalizeUnsubmittedRootOnResume(handle *aj.Handle, closed aj.Record, proof aj.Verification) error {
+	id, payload, err := aj.VerificationEvidence(map[string]any{
+		allocationEvidenceOperationField: "unsubmitted root retry finalize",
+		"allocation_id":                  closed.ID,
+		"absence_evidence_id":            proof.EvidenceID,
+		"record_updated_at":              closed.UpdatedAt,
+		"outcome":                        "frozen plan allows no further attempt",
+	})
+	if err != nil {
+		return storageDecisionSourceError(err)
+	}
+	final := closed
+	final.State = aj.Cleaned
+	final.Reason = ""
+	final.Verifications = append(slices.Clone(closed.Verifications), aj.Verification{EvidenceID: id,
+		EvidenceJSON: payload, Complete: true, AbsenceVerified: true, ArtifactDispositionVerified: true})
+	if err := handle.Save(final); err != nil {
+		return errors.Join(unsubmittedRootFinalizeRefusal(closed), storageDecisionSourceError(err))
+	}
+	return cpierrors.Definite(cpierrors.Cloud(
+		"allocation %s settled its unsubmitted root attempt with no submission verified, and its frozen plan "+
+			"allows no further attempt, so it was released as cleaned; retrying create_vm creates the VM fresh",
+		closed.ID))
 }
 
 // unsubmittedRootRetryRefusal is the definite refusal of a retry that cannot

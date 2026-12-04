@@ -449,38 +449,126 @@ func TestManagedVMResumeNeverSettlesStepWithUPID(t *testing.T) {
 	}
 }
 
-func TestManagedVMResumeRootRefusalBudgetExhausted(t *testing.T) {
-	c := retryRootFixture(t, nil, &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"})
-	_, err := createVM(t.Context(), c.deps, c.args)
+// recordByID reads the failed generation by its ID, which still works once
+// the generation is closed and InspectVM no longer returns it.
+func (c *retryRootCase) recordByID(t *testing.T) aj.Record {
+	t.Helper()
+	record, err := c.journal.Inspect(c.failed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
+// requireFinalizedFresh checks a retry that settled the failed generation
+// with no attempt budget left: the error is definite and says a retry creates
+// the VM fresh, the generation is cleaned with its attempt closed and its
+// charges released, and the next create_vm builds the VM in a new generation.
+func (c *retryRootCase) requireFinalizedFresh(t *testing.T, err error) {
+	t.Helper()
 	if err == nil {
 		t.Fatal("a retry with no attempt budget planned a new attempt")
 	}
 	var cloud *cpierrors.Error
 	if !errors.As(err, &cloud) || cloud.Type() != cpierrors.TypeCloud || cloud.OkToRetry() ||
 		!cpierrors.IsDefinite(err) {
-		t.Fatalf("refusal is not a definite cloud error: %T %v", err, err)
+		t.Fatalf("result is not a definite cloud error: %T %v", err, err)
 	}
-	for _, part := range []string{"storage-journal finalize-cleanup", "--allocation-id " + c.failed.ID,
-		"--decision-id"} {
+	for _, part := range []string{c.failed.ID, "cleaned", "creates the VM fresh"} {
 		if !strings.Contains(err.Error(), part) {
-			t.Fatalf("refusal %q does not name %q", err, part)
+			t.Fatalf("error %q does not name %q", err, part)
 		}
 	}
-	record := c.record(t)
+	record := c.recordByID(t)
+	if record.State != aj.Cleaned || StorageAllocationCharging(record.State) {
+		t.Fatalf("settled generation = %s, want cleaned", record.State)
+	}
 	if len(record.Attempts) != 1 || record.Attempts[0].Completion == nil ||
-		!record.Attempts[0].Completion.NoSubmissionVerified || record.State != aj.ReconciliationRequired {
-		t.Fatalf("the refused attempt was not closed: %+v", record.Attempts)
+		!record.Attempts[0].Completion.NoSubmissionVerified {
+		t.Fatalf("the settled attempt was not closed: %+v", record.Attempts)
 	}
 	if c.client.creates != 0 || c.client.rootCalls != 1 {
 		t.Fatalf("creates=%d roots=%d", c.client.creates, c.client.rootCalls)
 	}
-	before := diagnosticFiles(t, c.directory)
-	_, again := createVM(t.Context(), c.deps, c.args)
-	if again == nil || !strings.Contains(again.Error(), "storage-journal finalize-cleanup") ||
-		!cpierrors.IsDefinite(again) {
-		t.Fatalf("a closed attempt with no budget did not point at finalize-cleanup: %v", again)
+	if _, err := createVM(t.Context(), c.deps, c.args); err != nil {
+		t.Fatalf("create_vm after the cleaned generation failed: %v", err)
 	}
-	if !reflect.DeepEqual(before, diagnosticFiles(t, c.directory)) || c.client.rootCalls != 1 {
-		t.Fatal("a retry after the closed attempt changed the journal or sent a root call")
+	fresh := c.record(t)
+	if fresh.ID == c.failed.ID || c.client.creates != 1 || c.client.rootCalls != 2 {
+		t.Fatalf("create_vm did not start a new generation: %s creates=%d roots=%d",
+			fresh.ID, c.client.creates, c.client.rootCalls)
+	}
+}
+
+// With no fallback budget, the retry settles the refused root attempt with
+// the same proof that would admit a new attempt, then finalizes the
+// generation to cleaned, because a cleaned generation is closed and the next
+// create_vm starts a new one.
+func TestManagedVMResumeRootRefusalBudgetExhausted(t *testing.T) {
+	c := retryRootFixture(t, nil, &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"})
+	_, err := createVM(t.Context(), c.deps, c.args)
+	if !slices.Contains(c.client.taskReads, fmt.Sprintf("n1/%d", c.vmid())) || c.client.haReads == 0 {
+		t.Fatalf("retry skipped the task or HA read: tasks %v ha %d", c.client.taskReads, c.client.haReads)
+	}
+	c.requireFinalizedFresh(t, err)
+}
+
+// closeWithoutFinalize closes the failed attempt the way a retry does and
+// stops before the write that finalizes it, which is the shape a crash
+// between the two writes leaves.
+func (c *retryRootCase) closeWithoutFinalize(t *testing.T) {
+	t.Helper()
+	h, err := c.journal.Acquire(t.Context(), c.failed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, payload, err := aj.VerificationEvidence(map[string]any{
+		allocationEvidenceOperationField: unsubmittedRootOperation, "vmid": c.vmid(), "crash": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := closeUnsubmittedRootAttempt(h, h.Record(), aj.Verification{EvidenceID: id,
+		EvidenceJSON: payload, Complete: true, AbsenceVerified: true, VMAbsenceVerified: true,
+		ArtifactDispositionVerified: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !cleanupClosedUnsubmittedRoot(closed) {
+		t.Fatal("closing left no closed unsubmitted root")
+	}
+}
+
+// A retry that finds the attempt closed but not finalized proves absence
+// again and finalizes, when the record still holds settling evidence.
+func TestManagedVMResumeFinalizesClosedRootWithNoBudget(t *testing.T) {
+	c := retryRootFixture(t, nil, &sdkerrors.APIError{HTTPCode: 403, Message: "Permission check failed"})
+	c.closeWithoutFinalize(t)
+	_, err := createVM(t.Context(), c.deps, c.args)
+	if !slices.Contains(c.client.taskReads, fmt.Sprintf("n1/%d", c.vmid())) || c.client.haReads == 0 {
+		t.Fatalf("retry finalized without proving absence again: tasks %v ha %d",
+			c.client.taskReads, c.client.haReads)
+	}
+	c.requireFinalizedFresh(t, err)
+}
+
+// Without settling evidence the retry cannot prove absence itself, so a
+// closed attempt with no budget still points at finalize-cleanup.
+func TestManagedVMResumeClosedRootWithoutEvidenceNeedsFinalizeCleanup(t *testing.T) {
+	c := retryRootFixture(t, nil, &sdkerrors.APIError{HTTPCode: 500, Message: "VM is locked (migrate)"})
+	c.closeWithoutFinalize(t)
+	c.stripRootEvidence(t)
+	before := diagnosticFiles(t, c.directory)
+	_, err := createVM(t.Context(), c.deps, c.args)
+	if err == nil || !strings.Contains(err.Error(), "storage-journal finalize-cleanup") ||
+		!strings.Contains(err.Error(), "--allocation-id "+c.failed.ID) || !cpierrors.IsDefinite(err) {
+		t.Fatalf("a closed attempt with no evidence did not point at finalize-cleanup: %v", err)
+	}
+	if !reflect.DeepEqual(before, diagnosticFiles(t, c.directory)) || c.client.rootCalls != 1 ||
+		c.client.haReads != 0 || len(c.client.taskReads) != 0 {
+		t.Fatal("a refused retry read PVE, changed the journal, or sent a root call")
 	}
 }
