@@ -4,12 +4,12 @@ The [BOSH CPI certification](https://github.com/cloudfoundry/bosh-cpi-certificat
 
 ## Latest run
 
-**PASSED** on 2026-12-04: 0.14.1 to candidate.tgz, 44 steps passed, 0 failed, in 1h09m59s. Full report: [runs/2026-12-04-040820.md](runs/2026-12-04-040820.md).
+**PASSED** on 2026-12-05: 0.14.1 to 0.14.2, 44 steps passed, 0 failed, in 1h08m54s. Full report: [runs/2026-12-05-023155.md](runs/2026-12-05-023155.md).
 
 | Item | Value |
 |---|---|
 | CPI release before | 0.14.1 |
-| CPI release after | candidate.tgz |
+| CPI release after | 0.14.2 |
 | bosh release | held |
 | Stemcell | bosh-proxmox-kvm-ubuntu-noble-go_agent-light/1.383 |
 | BOSH director | 282.1.13 |
@@ -20,6 +20,7 @@ The [BOSH CPI certification](https://github.com/cloudfoundry/bosh-cpi-certificat
 
 | Date | Result | CPI upgrade | Steps failed | Wall clock | Report |
 |---|---|---|---|---|---|
+| 2026-12-05 | PASSED | 0.14.1 to 0.14.2 | 0 | 1h08m54s | [runs/2026-12-05-023155.md](runs/2026-12-05-023155.md) |
 | 2026-12-04 | PASSED | 0.14.1 to candidate.tgz | 0 | 1h09m59s | [runs/2026-12-04-040820.md](runs/2026-12-04-040820.md) |
 | 2026-11-28 | PASSED | 0.14.0 to 0.14.1 | 0 | 1h09m22s | [runs/2026-11-28-023148.md](runs/2026-11-28-023148.md) |
 | 2026-11-27 | PASSED | 0.14.0 to candidate.tgz | 0 | 1h09m57s | [runs/2026-11-27-143000.md](runs/2026-11-27-143000.md) |
