@@ -29,7 +29,7 @@ jobs:
       contents: read
       packages: read
     container:
-      image: ghcr.io/fivetwenty-io/bosh-proxmox-cpi-ci@sha256:29400a8878ed8012c49c16eb7d721ac294c0919995ba01377768b53a7d4c8d73
+      image: ghcr.io/fivetwenty-io/bosh-proxmox-cpi-ci@sha256:3ad200eb29c2948133876223d2cc47d1ee630b2e7d97296aee7642b9bd039f84
     defaults:
       run:
         shell: bash
