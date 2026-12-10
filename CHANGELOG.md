@@ -12,6 +12,8 @@ work as it lands; cutting a release renames it to the new version and dates it. 
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-10
+
 ### Changed
 
 - The CPI is now built with Go 1.27.5. The `golang-1.27` package now carries `go1.27.5.linux-amd64.tar.gz`, and CI runs in the matching `golang:1.27` image.
@@ -1591,7 +1593,8 @@ to end against a live cluster.
 
 - Initial PVE CPI spike: the JSON-RPC dispatcher, the first VM and disk methods, and the BOSH release skeleton.
 
-[Unreleased]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.3...HEAD
+[0.14.3]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/fivetwenty-io/bosh-proxmox-cpi-release/compare/v0.13.3...v0.14.0
