@@ -1,4 +1,4 @@
-golang-1.27/go1.27.4.linux-amd64.tar.gz:
-  size: 70680823
-  object_id: 426efb59-3e6d-44ff-4443-c10ba194a0c0
-  sha: sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+golang-1.27/go1.27.5.linux-amd64.tar.gz:
+  size: 70771336
+  object_id: e44bfac7-f009-48f8-41ff-0d8e61f0157f
+  sha: sha256:174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
