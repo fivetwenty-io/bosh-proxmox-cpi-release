@@ -12,6 +12,14 @@ work as it lands; cutting a release renames it to the new version and dates it. 
 
 ## [Unreleased]
 
+### Changed
+
+- The CPI is now built with Go 1.27.5. The `golang-1.27` package now carries `go1.27.5.linux-amd64.tar.gz`, and CI runs in the matching `golang:1.27` image.
+
+- Third-party Go dependencies are refreshed to their latest releases, including the AWS SDK for Go v2 modules behind the S3 stemcell fetcher, OpenTelemetry at v1.48.0, gRPC at v1.85.1, and `golang.org/x/net`, `golang.org/x/sys`, `golang.org/x/term`, and `golang.org/x/text`. No direct dependency has a newer major version, and none is archived, deprecated, or stale.
+
+- The CI tooling moves to the latest releases, which means golangci-lint v2.16.0, govulncheck v1.11.0, and trivy v0.77.0. gosec stays on v2.30.0 and staticcheck on v0.8.2, which are still their latest releases.
+
 ## [0.14.2] - 2026-12-03
 
 ### Fixed
