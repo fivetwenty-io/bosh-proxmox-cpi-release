@@ -5,15 +5,15 @@
 # source as Makefile GO_BLOB_SHA.
 set -euo pipefail
 
-BLOB="golang-1.27/go1.27.4.linux-amd64.tar.gz"
+BLOB="golang-1.27/go1.27.5.linux-amd64.tar.gz"
 
 # ---------------------------------------------------------------------------
 # SHA256 verification
-# Canonical digest: Makefile GO_BLOB_SHA (go1.27.4.linux-amd64.tar.gz from
+# Canonical digest: Makefile GO_BLOB_SHA (go1.27.5.linux-amd64.tar.gz from
 # https://dl.google.com/go/).  Pinned here so the packaging script is
 # self-contained and verifiable without the Makefile.
 # ---------------------------------------------------------------------------
-EXPECTED_SHA256="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+EXPECTED_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
 
 echo "==> Verifying Go toolchain tarball SHA256"
 ACTUAL_SHA256="$(sha256sum "${BLOB}" | awk '{print $1}')"

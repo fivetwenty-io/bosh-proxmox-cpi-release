@@ -51,11 +51,11 @@ GO_SOURCES := $(shell find $(SRC_ROOT) -type f -name '*.go' -not -path '*/vendor
 
 # BOSH release blob config
 BLOBS_DIR    := blobs
-GO_BLOB_VER  := 1.27.4
+GO_BLOB_VER  := 1.27.5
 GO_BLOB_NAME := go$(GO_BLOB_VER).linux-amd64.tar.gz
 GO_BLOB_KEY  := golang-1.27/$(GO_BLOB_NAME)
 GO_BLOB_URL  := https://dl.google.com/go/$(GO_BLOB_NAME)
-GO_BLOB_SHA  := 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+GO_BLOB_SHA  := 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 
 ##@ General
 
