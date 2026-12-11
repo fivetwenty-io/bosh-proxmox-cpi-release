@@ -1,0 +1,28 @@
+name: bosh-proxmox-cpi
+version: 0.14.3
+commit_hash: 07ce91bb
+uncommitted_changes: false
+jobs:
+- name: pve_cpi
+  version: 080857f4524c76576ab7cea73197a02f3ed2858325d8a410117c31818affc28c
+  fingerprint: 080857f4524c76576ab7cea73197a02f3ed2858325d8a410117c31818affc28c
+  sha1: sha256:f0870791f43e05f41469ed6c4c7a40d73ee7536c6be7ab960740b9cb31232b58
+  packages:
+  - pve_cpi
+packages:
+- name: golang-1.27
+  version: 64139ae60aef368ab96608e5d5258d6f51d076cf15b84047d86fc5e0190d9328
+  fingerprint: 64139ae60aef368ab96608e5d5258d6f51d076cf15b84047d86fc5e0190d9328
+  sha1: sha256:911e83bbffd5f5fd66190f8791fa0de642ef8694109775e492c5c40e4c7be445
+  dependencies: []
+- name: pve_cpi
+  version: 4e4a2d3990824366fe323f029c3b7e21ae9834949be959fc3d54032741a9b246
+  fingerprint: 4e4a2d3990824366fe323f029c3b7e21ae9834949be959fc3d54032741a9b246
+  sha1: sha256:69b6a89facc6698a98a529db61bbb00ef414990a00edba4fa87ffbe01108efc1
+  dependencies:
+  - golang-1.27
+license:
+  version: 0170c5a6520eeae2adbb57b56632b5227821515f5d4db57626da22d5d6120e5b
+  fingerprint: 0170c5a6520eeae2adbb57b56632b5227821515f5d4db57626da22d5d6120e5b
+  sha1: sha256:a3b06e9729af0529b03d45360a219ee68ab5a709e4aadfe0ace632d90f037a58
+no_compression: false
