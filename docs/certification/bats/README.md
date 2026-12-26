@@ -4,12 +4,12 @@ The [BOSH Acceptance Tests](https://github.com/cloudfoundry/bosh-acceptance-test
 
 ## Latest run
 
-**PASSED** on 2026-12-10: 47 examples, 0 failures, 11 skipped, in 2h23m54s. Full report: [runs/2026-12-10-212133.md](runs/2026-12-10-212133.md).
+**PASSED** on 2026-12-26: 47 examples, 0 failures, 11 skipped, in 2h24m02s. Full report: [runs/2026-12-26-041317.md](runs/2026-12-26-041317.md).
 
 | Item | Value |
 |---|---|
-| CPI release | v0.14.2-12-g07ce91bb-dirty |
-| BATS revision | cd2d8e4 |
+| CPI release | v0.14.3-2-gdf8e7952-dirty |
+| BATS revision | 9ecabc9 |
 | BOSH director | 282.1.13 |
 | Stemcell | bosh-proxmox-kvm-ubuntu-noble-go_agent-light/1.383 |
 | Proxmox VE | 9.3.1 |
@@ -18,6 +18,7 @@ The [BOSH Acceptance Tests](https://github.com/cloudfoundry/bosh-acceptance-test
 
 | Date | Result | Examples | Failures | Wall clock | Report |
 |---|---|---|---|---|---|
+| 2026-12-26 | PASSED | 47 | 0 | 2h24m02s | [runs/2026-12-26-041317.md](runs/2026-12-26-041317.md) |
 | 2026-12-10 | PASSED | 47 | 0 | 2h23m54s | [runs/2026-12-10-212133.md](runs/2026-12-10-212133.md) |
 | 2026-12-05 | PASSED | 47 | 0 | 2h23m38s | [runs/2026-12-05-040807.md](runs/2026-12-05-040807.md) |
 | 2026-12-04 | PASSED | 47 | 0 | 2h23m42s | [runs/2026-12-04-054553.md](runs/2026-12-04-054553.md) |
